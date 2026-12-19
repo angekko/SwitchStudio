@@ -25,6 +25,18 @@ O **SwitchStudio** transforma o seu Nintendo Switch (com Atmosphère CFW) em um 
 
 Grave horas de gameplay em 720p30 com áudio em duas trilhas direto no microSD, OU faça **live stream direto do Switch pelo Wi-Fi** para **YouTube, Twitch, Kick ou servidor RTMP/RTMPS personalizado** — com a sua voz no headset USB ou somente com o som do jogo, **sem PC, sem placa de captura e sem OBS**.
 
+## Capturas de tela no Nintendo Switch OLED
+
+Na aba **Studio**, você pode testar o microfone, equilibrar o volume da voz e do jogo e escolher quanto o som do jogo diminui quando você fala.
+
+[![Aba Studio com monitoramento do microfone, ganho de voz, volume do jogo e redução automática de volume](docs/screenshots/studio.jpg)](docs/screenshots/studio.jpg)
+
+| Live · YouTube, Twitch, Kick e RTMP personalizado | System · Atalhos e diagnóstico de áudio |
+| :---: | :---: |
+| [![Aba Live com o YouTube selecionado e a transmissão encerrada após uma pausa na captura](docs/screenshots/live.jpg)](docs/screenshots/live.jpg) | [![Aba System com atalhos do controle, estado da última sessão e diagnóstico do microfone](docs/screenshots/system.jpg)](docs/screenshots/system.jpg) |
+
+*Na imagem da aba Live, a captura do jogo ficou pausada por mais de 45 segundos e o SwitchStudio encerrou a transmissão (`E44`).*
+
 ### Principais Recursos
 
 | Recurso | Detalhes |

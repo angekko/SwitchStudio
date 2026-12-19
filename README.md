@@ -25,6 +25,18 @@
 
 Record hours of 720p30 gameplay with dual-track audio straight to your microSD card, OR broadcast live directly from your Switch over Wi-Fi to **YouTube, Twitch, Kick, or any Custom RTMP/RTMPS server** — with or without a microphone, **without ever touching a PC or capture card**.
 
+## Screenshots from a Nintendo Switch OLED
+
+**Studio** lets you test your microphone, balance voice and game audio, and set how much the game volume drops when you speak.
+
+[![Studio with microphone monitoring, voice gain, game volume and auto-ducking controls](docs/screenshots/studio.jpg)](docs/screenshots/studio.jpg)
+
+| Live · YouTube, Twitch, Kick and custom RTMP | System · Shortcuts and audio diagnostics |
+| :---: | :---: |
+| [![Live with YouTube selected and the stream stopped after a capture timeout](docs/screenshots/live.jpg)](docs/screenshots/live.jpg) | [![System showing controller shortcuts, the last session status and microphone diagnostics](docs/screenshots/system.jpg)](docs/screenshots/system.jpg) |
+
+*In the Live screenshot, gameplay capture paused for over 45 seconds, so SwitchStudio stopped the stream (`E44`).*
+
 ### Key Features
 
 | Feature | Details |
