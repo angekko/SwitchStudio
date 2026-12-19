@@ -1,0 +1,1379 @@
+#include <stdalign.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+
+#include <switch.h>
+
+#include "grcd.h"
+#include "led.h"
+#include "live.h"
+#include "mic_capture.h"
+#include "mkv_muxer.h"
+#include "studio_config.h"
+#include "usbhs_mitm.h"
+
+#define STUDIO_VERSION "1.4.0"
+#define STUDIO_BOOT_GUARD_PATH "sdmc:/config/switchstudio/boot_pending.flag"
+#define STUDIO_FAT32_SPLIT_BYTES (3900000000ULL) // ~3.63 GB safe auto-split below 4 GB FAT32 cap
+#define DISK_RING_SIZE (1024 * 1024)             // 1 MB async write / live ring (~1.3s stall immunity!)
+
+// ---------------------------------------------------------------------------
+// libnx Sysmodule Bootstrap (Ultra-safe, zero abort/fatalThrow, ~2.8 MB total)
+// ---------------------------------------------------------------------------
+u32 __nx_applet_type = AppletType_None;
+u32 __nx_fs_num_sessions = 2;
+
+#define INNER_HEAP_SIZE 0xD0000 // Includes 338 KiB BSD transfer memory (128 KiB TCP TX) + live worker + USB mic DMA
+size_t nx_inner_heap_size = INNER_HEAP_SIZE;
+char   nx_inner_heap[INNER_HEAP_SIZE];
+
+void __libnx_initheap(void) {
+    void *addr = nx_inner_heap;
+    size_t size = nx_inner_heap_size;
+    extern char *fake_heap_start;
+    extern char *fake_heap_end;
+    fake_heap_start = (char *)addr;
+    fake_heap_end   = (char *)addr + size;
+}
+
+static bool g_fs_ok   = false;
+static bool g_time_ok = false;
+static bool g_hid_ok  = false;
+static bool g_hidsys_ok = false;
+
+void __appInit(void) {
+    Result rc = smInitialize();
+    if (R_FAILED(rc)) return;
+
+    rc = setsysInitialize();
+    if (R_SUCCEEDED(rc)) {
+        SetSysFirmwareVersion fw;
+        if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw))) {
+            hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+        }
+        setsysExit();
+    }
+
+    if (R_SUCCEEDED(fsInitialize())) {
+        if (R_SUCCEEDED(fsdevMountSdmc())) g_fs_ok = true;
+    }
+
+    if (R_SUCCEEDED(timeInitialize())) {
+        g_time_ok = true;
+    }
+}
+
+void __appExit(void) {
+    if (g_hidsys_ok) hidsysExit();
+    if (g_hid_ok)    hidExit();
+    if (g_time_ok)   timeExit();
+    if (g_fs_ok) {
+        fsdevUnmountAll();
+        fsExit();
+    }
+    smExit();
+}
+
+// ---------------------------------------------------------------------------
+// Static aligned DMA/IPC & Async Disk Ring (~700 KB BSS, ZERO runtime malloc!)
+// ---------------------------------------------------------------------------
+static alignas(0x1000) uint8_t g_video_buf[GRCD_VIDEO_BUF_SIZE];            // 224 KB
+static alignas(0x1000) uint8_t g_audio_buf[GRCD_AUDIO_BUF_SIZE];            // 16 KB
+static alignas(0x1000) uint8_t g_mic_raw_pool[MIC_NUM_BUFS * MIC_BUF_BYTES];// 12 KB
+static uint8_t                 g_mkv_io_buf[MKV_WRITE_BUF_SIZE];            // 32 KB
+static uint8_t                 g_disk_ring[DISK_RING_SIZE];
+_Static_assert(DISK_RING_SIZE==LIVE_BYTES,"Shared buffer must match");
+static _Atomic bool g_live;
+static bool g_capture_ok;
+static uint64_t g_live_start_ms, g_live_last_video_ms;
+
+static int16_t g_mic_tmp_mono[1024];
+static int16_t g_mix_out_stereo[1024 * 2];
+static int16_t g_mic_iso_mono[1024];
+static int16_t g_zero_game_stereo[1024 * 2]; // Used by seamless gap-filler so voice NEVER drops!
+
+// Async microSD writer state (decouples capture threads from microSD fwrite/fflush stalls!)
+static Mutex            g_disk_mutex;
+static Event            g_disk_wake;
+static FILE            *g_disk_fp = NULL;
+static size_t           g_disk_rd = 0;
+static size_t           g_disk_wr = 0;
+static bool             g_disk_writing = false;
+static volatile bool    g_disk_err = false;
+static volatile size_t  g_disk_peak_fill = 0;
+static volatile uint32_t g_disk_flushes = 0;
+
+// Dynamic SPS/PPS captured if game emits them (fallback to Switch defaults)
+static uint8_t g_dyn_sps[64];
+static size_t  g_dyn_sps_len = 0;
+static uint8_t g_dyn_pps[32];
+static size_t  g_dyn_pps_len = 0;
+
+// ---------------------------------------------------------------------------
+// Global State
+// ---------------------------------------------------------------------------
+typedef enum {
+    REC_IDLE = 0,
+    REC_WAITING_IDR = 1,
+    REC_RECORDING = 2
+} RecState;
+
+static StudioConfig     g_cfg;
+static StudioConfig     g_rec_cfg; // Immutable snapshot for the active recording session
+static StudioGrcd       g_grcd;
+static MkvMuxer         g_mkv;
+static MicCapture       g_mic;
+static StudioMixerState g_mixer;
+
+static Mutex g_mkv_mutex;
+static Event g_start_event;
+
+static volatile bool     g_running = true;
+static volatile bool     g_want_record = false;
+static volatile bool     g_mic_active = false;
+static volatile bool     g_mic_session_busy = false;
+static volatile bool     g_request_auto_stop = false;
+static volatile int      g_rec_state = REC_IDLE;
+
+static volatile uint64_t g_base_ts_us = 0;
+static volatile uint64_t g_pts_offset_ms = 0;
+static volatile uint64_t g_last_raw_vts_us = 0;
+static volatile uint64_t g_last_activity_ms = 0;
+
+static volatile uint32_t g_video_drops = 0;
+static volatile uint32_t g_audio_errors = 0;
+static volatile uint32_t g_audio_gaps = 0;
+static volatile uint32_t g_audio_filled = 0;
+static volatile uint32_t g_mic_underruns = 0;
+static volatile uint64_t g_last_raw_ats_us = 0;
+static bool              g_audio_anchored = false;
+static uint64_t          g_audio_anchor_ms = 0;
+static uint64_t          g_audio_written_frames = 0;
+static volatile uint32_t g_cap_events_seen = 0;
+static volatile uint32_t g_combo_events_seen = 0;
+static volatile int32_t  g_mic_peak_session = 0;
+static volatile uint32_t g_total_recordings = 0;
+static volatile uint32_t g_session_highlights = 0;
+
+static char     g_cur_file[160] = {0};
+static char     g_last_file[160] = {0};
+static char     g_last_stop_reason[64] = "boot";
+static char     g_last_mic_info[160] = "not_probed_yet";
+static uint64_t g_last_bytes = 0;
+static uint32_t g_last_vframes = 0;
+static uint32_t g_last_apkts = 0;
+static double   g_last_duration_s = 0.0;
+static Result   g_grcd_open_rc = 0;
+static Result   g_npad_init_rc = 0;
+static Result   g_hidsys_input_rc = 0;
+static uint32_t g_boot_seq_counter = 1;
+
+static uint64_t get_foreground_aruid(void) {
+    u64 app_pid = 0;
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        pmdmntGetApplicationProcessId(&app_pid);
+        pmdmntExit();
+    }
+    return app_pid;
+}
+
+// Permits aruid=0 (sysmodule) to read Npad button combos globally without taking focus from games!
+static Result safe_enable_sysmodule_input(void) {
+    const struct {
+        u8 permit_input;
+        u8 pad[7];
+        u64 aruid;
+    } in = { 1, {0}, 0 };
+    return serviceDispatchIn(hidsysGetServiceSession(), 503, in);
+}
+
+// Zero-abort Npad activation (replaces padConfigureInput which calls diagAbortWithResult!)
+static Result safe_init_npad(void) {
+    u32 rev = 0x0;
+    if (hosversionAtLeast(5, 0, 0))  rev = 0x1;
+    if (hosversionAtLeast(6, 0, 0))  rev = 0x2;
+    if (hosversionAtLeast(8, 0, 0))  rev = 0x3;
+    if (hosversionAtLeast(18, 0, 0)) rev = 0x5;
+
+    Result rc;
+    if (hosversionBefore(5, 0, 0)) {
+        u64 aruid = 0;
+        rc = serviceDispatchIn(hidGetServiceSession(), 103, aruid, .in_send_pid = true);
+    } else {
+        const struct {
+            u32 revision;
+            u32 pad;
+            u64 aruid;
+        } in = { rev, 0, 0 };
+        rc = serviceDispatchIn(hidGetServiceSession(), 109, in, .in_send_pid = true);
+    }
+    if (R_FAILED(rc)) return rc;
+
+    static const HidNpadIdType id_set[9] = {
+        HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3, HidNpadIdType_No4,
+        HidNpadIdType_No5, HidNpadIdType_No6, HidNpadIdType_No7, HidNpadIdType_No8,
+        HidNpadIdType_Handheld
+    };
+    rc = hidSetSupportedNpadIdType(id_set, 9);
+    if (R_FAILED(rc)) return rc;
+
+    return hidSetSupportedNpadStyleSet(HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+static inline uint64_t now_ms(void) {
+    return armTicksToNs(armGetSystemTick()) / 1000000ULL;
+}
+
+static uint64_t get_sd_free_mb(void) {
+    struct statvfs st;
+    if (statvfs("sdmc:/", &st) != 0) return 999999ULL; // Don't falsely block if statvfs unsupported
+    uint64_t free_bytes = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+    return free_bytes / (1024ULL * 1024ULL);
+}
+
+static void generate_output_path(char *out, size_t cap) {
+    mkdir(STUDIO_DIR_VIDEOS, 0777);
+    mkdir(STUDIO_DIR_OUTPUT, 0777);
+
+    u64 posix_ts = 0;
+    if (g_time_ok && R_SUCCEEDED(timeGetCurrentTime(TimeType_LocalSystemClock, &posix_ts)) && posix_ts > 1600000000ULL) {
+        TimeCalendarTime cal;
+        if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(posix_ts, &cal, NULL))) {
+            snprintf(out, cap, "%s/rec_%04u%02u%02u_%02u%02u%02u.mkv",
+                     STUDIO_DIR_OUTPUT,
+                     (unsigned)cal.year, (unsigned)cal.month, (unsigned)cal.day,
+                     (unsigned)cal.hour, (unsigned)cal.minute, (unsigned)cal.second);
+            // Avoid clobbering if two recordings start in the same second
+            struct stat st;
+            if (stat(out, &st) != 0) return;
+        }
+    }
+
+    // Fallback sequential naming (always unique)
+    for (; g_boot_seq_counter < 99999; g_boot_seq_counter++) {
+        snprintf(out, cap, "%s/rec_%05u.mkv", STUDIO_DIR_OUTPUT, g_boot_seq_counter);
+        struct stat st;
+        if (stat(out, &st) != 0) {
+            g_boot_seq_counter++;
+            return;
+        }
+    }
+    snprintf(out, cap, "%s/rec_latest.mkv", STUDIO_DIR_OUTPUT);
+}
+
+static const char *state_name(int s) {
+    switch (s) {
+        case REC_IDLE:        return "IDLE";
+        case REC_WAITING_IDR: return "WAITING_GAME_KEYFRAME";
+        case REC_RECORDING:   return "RECORDING";
+        default:              return "UNKNOWN";
+    }
+}
+
+static void write_status_log(void) {
+    if (!g_fs_ok) return;
+    mkdir("sdmc:/config", 0777);
+    mkdir(STUDIO_DIR_CONFIG, 0777);
+
+    FILE *f = fopen(STUDIO_LOG_PATH, "w");
+    if (!f) return;
+
+    u64 uptime_s = now_ms() / 1000ULL;
+    u64 free_mb  = get_sd_free_mb();
+
+    fprintf(f, "=== SwitchStudio sys-studio v%s ===\n", STUDIO_VERSION);
+    fprintf(f, "hos_ver=%u.%u.%u\n",
+            HOSVER_MAJOR(hosversionGet()),
+            HOSVER_MINOR(hosversionGet()),
+            HOSVER_MICRO(hosversionGet()));
+    fprintf(f, "uptime_s=%llu\n", (unsigned long long)uptime_s);
+    fprintf(f, "state=%s\n", g_live ? "LIVE_SESSION" : state_name(g_rec_state));
+    yt_stats(f);
+    fprintf(f, "services: fs=%d time=%d hid=%d hidsys=%d npad_rc=0x%X hidsys_in_rc=0x%X grcd_rc=0x%X\n",
+            g_fs_ok ? 1 : 0, g_time_ok ? 1 : 0,
+            g_hid_ok ? 1 : 0, g_hidsys_ok ? 1 : 0,
+            (unsigned)g_npad_init_rc, (unsigned)g_hidsys_input_rc, (unsigned)g_grcd_open_rc);
+    {
+        UsbHsMitmStats ms;
+        usbhs_mitm_get_stats(&ms);
+        fprintf(f, "usbhs_mitm: ok=%d open=0x%X inst=0x%X clr=0x%X thr=0x%X q=%u audio=%u act=%u fwd=%u fail=%u denied=%u (%04X:%04X if#%u)\n",
+                ms.installed ? 1 : 0, (unsigned)ms.sm_open_rc, (unsigned)ms.install_rc,
+                (unsigned)ms.clear_future_rc, (unsigned)ms.thread_rc,
+                (unsigned)ms.queries_seen, (unsigned)ms.audio_sessions, (unsigned)ms.active_sessions,
+                (unsigned)ms.requests_fwd, (unsigned)ms.fwd_failures, (unsigned)ms.denied_mic_count,
+                (unsigned)ms.last_denied_vid, (unsigned)ms.last_denied_pid, (unsigned)ms.last_denied_if);
+    }
+    fprintf(f, "sd_free_mb=%llu\n", (unsigned long long)free_mb);
+    fprintf(f, "triggers: capture_2x=%d (seen=%u) combo=%s (seen=%u)\n",
+            g_cfg.trigger_capture_doubletap ? 1 : 0, (unsigned)g_cap_events_seen,
+            studio_combo_name(g_cfg.combo_preset), (unsigned)g_combo_events_seen);
+    fprintf(f, "audio_cfg: mic=%d gain=%d%% game=%d%% gate=%d%% duck=%d%% pro_dsp=%d dual_track=%d\n",
+            g_cfg.mic_enabled ? 1 : 0, g_cfg.mic_gain_pct, g_cfg.game_vol_pct,
+            g_cfg.noise_gate_pct, g_cfg.auto_duck_pct,
+            g_cfg.voice_pro_dsp ? 1 : 0, g_cfg.dual_audio_track ? 1 : 0);
+    fprintf(f, "mic_status=%s\n", g_last_mic_info);
+    fprintf(f, "mic_active=%d mic_peak_session=%d\n",
+            g_mic_active ? 1 : 0, (int)g_mic_peak_session);
+    fprintf(f, "total_recordings=%u session_highlights=%u\n",
+            (unsigned)g_total_recordings, (unsigned)g_session_highlights);
+    fprintf(f, "last_stop_reason=%s\n", g_last_stop_reason);
+    if (g_live) {
+        fprintf(f,"live_capture=1 mic=%d peak=%d underruns=%u gaps=%u vdrops=%u aerrs=%u\n",
+                (int)g_mic_active,(int)g_mic_peak_session,(unsigned)g_mic_underruns,
+                (unsigned)g_audio_gaps,(unsigned)g_video_drops,(unsigned)g_audio_errors);
+    } else if (g_rec_state == REC_RECORDING) {
+        fprintf(f, "current_file=%s\n", g_cur_file);
+        fprintf(f, "current_bytes=%llu vframes=%u apkts=%u vdrops=%u aerrs=%u\n",
+                (unsigned long long)g_mkv.bytes_written,
+                (unsigned)g_mkv.video_frames,
+                (unsigned)g_mkv.audio_packets,
+                (unsigned)g_video_drops,
+                (unsigned)g_audio_errors);
+    }
+    if (g_last_file[0]) {
+        fprintf(f, "last_file=%s\n", g_last_file);
+        fprintf(f, "last_duration_s=%.2f last_mb=%.2f vframes=%u apkts=%u agaps=%u afill=%u mic_und=%u disk_pk=%uKB\n",
+                g_last_duration_s, (double)g_last_bytes / (1024.0 * 1024.0),
+                (unsigned)g_last_vframes, (unsigned)g_last_apkts,
+                (unsigned)g_audio_gaps, (unsigned)g_audio_filled, (unsigned)g_mic_underruns,
+                (unsigned)(g_disk_peak_fill / 1024U));
+    }
+
+    fflush(f);
+    fclose(f);
+}
+
+// ---------------------------------------------------------------------------
+// Recording Lifecycle
+// ---------------------------------------------------------------------------
+static void start_recording(const char *trigger_src) {
+    if (g_want_record || yt_busy() || !g_capture_ok) return;
+    bool live = strcmp(trigger_src,"youtube")==0;
+
+    // Wait briefly if previous mic session is still closing
+    for (int w = 0; w < 20 && __atomic_load_n(&g_mic_session_busy, __ATOMIC_ACQUIRE); w++) {
+        svcSleepThread(10000000ULL);
+    }
+
+    // Reload user settings from SD and freeze an immutable snapshot for this session
+    studio_config_load(&g_cfg);
+    g_rec_cfg = g_cfg;
+
+    if (!live && get_sd_free_mb() < 200ULL) {
+        snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "sd_full_under_200mb");
+        if (g_hidsys_ok) studio_led_set(STUDIO_LED_ERROR, g_cfg.led_indicator);
+        write_status_log();
+        return;
+    }
+
+    Result rc = studio_grcd_open(&g_grcd);
+    g_grcd_open_rc = rc;
+    if (R_FAILED(rc)) {
+        snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "grcd_open_fail_0x%X", (unsigned)rc);
+        if (g_hidsys_ok) studio_led_set(STUDIO_LED_ERROR, g_cfg.led_indicator);
+        write_status_log();
+        return;
+    }
+
+    if (live) {
+        mutexLock(&g_disk_mutex);
+        bool idle=!g_disk_fp && !g_disk_writing;
+        mutexUnlock(&g_disk_mutex);
+        bool has_any_audio = (g_rec_cfg.game_vol_pct > 0) || (g_rec_cfg.mic_enabled && g_rec_cfg.mic_gain_pct > 0);
+        if (!idle || !has_any_audio || !yt_start()) {
+            if (!yt_busy() && yt_state()!=L_ERROR) yt_fail(41);
+            if (g_hidsys_ok) studio_led_set(STUDIO_LED_ERROR,true);
+            write_status_log();
+            return;
+        }
+        g_live_start_ms=now_ms();
+        g_live_last_video_ms=0;
+    }
+    g_live=live;
+    studio_mixer_init(&g_mixer);
+    g_video_drops        = 0;
+    g_audio_errors       = 0;
+    g_audio_gaps         = 0;
+    g_audio_filled       = 0;
+    g_mic_underruns      = 0;
+    g_last_raw_ats_us    = 0;
+    g_audio_anchored     = false;
+    g_audio_anchor_ms    = 0;
+    g_audio_written_frames = 0;
+    g_disk_peak_fill     = 0;
+    g_disk_flushes       = 0;
+    g_mic_peak_session   = 0;
+    g_session_highlights = 0;
+    g_base_ts_us         = 0;
+    g_pts_offset_ms      = 0;
+    g_last_raw_vts_us   = 0;
+    g_request_auto_stop = false;
+    g_cur_file[0]       = '\0';
+    __atomic_store_n(&g_last_activity_ms, now_ms(), __ATOMIC_RELEASE);
+
+    snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "started_by_%s", trigger_src);
+
+    __atomic_store_n(&g_rec_state, REC_WAITING_IDR, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_want_record, true, __ATOMIC_RELEASE);
+
+    if (g_hidsys_ok) studio_led_set(STUDIO_LED_WAITING, live || g_cfg.led_indicator);
+    eventFire(&g_start_event);
+    write_status_log();
+}
+
+static void stop_recording(const char *reason, bool is_error) {
+    if (!g_want_record && g_rec_state == REC_IDLE) return;
+
+    __atomic_store_n(&g_want_record, false, __ATOMIC_RELEASE);
+    bool was_live=g_live;
+    if (was_live) yt_stop();
+    eventClear(&g_start_event);
+
+    // Give mic & active transfer loops a brief moment to settle cleanly
+    svcSleepThread(120000000ULL); // 120 ms
+
+    bool saved_file = false;
+    mutexLock(&g_mkv_mutex);
+    if (g_mkv.is_open) {
+        g_last_vframes    = g_mkv.video_frames;
+        g_last_apkts      = g_mkv.audio_packets;
+        g_last_duration_s = (double)(g_mkv.last_video_ts_ms + 33ULL) / 1000.0;
+        strncpy(g_last_file, g_cur_file, sizeof(g_last_file) - 1);
+        g_last_file[sizeof(g_last_file) - 1] = '\0';
+
+        mkv_close(&g_mkv);
+        g_last_bytes      = g_mkv.bytes_written; // Read AFTER mkv_close flushes final bytes!
+        g_total_recordings++;
+        saved_file = true;
+    }
+    g_dyn_sps_len = 0;
+    g_dyn_pps_len = 0;
+    g_live=false;
+    __atomic_store_n(&g_rec_state, REC_IDLE, __ATOMIC_RELEASE);
+    mutexUnlock(&g_mkv_mutex);
+
+    snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "%s", reason ? reason : "stopped");
+
+    if (g_hidsys_ok) {
+        if (is_error)        studio_led_set(STUDIO_LED_ERROR, was_live || g_cfg.led_indicator);
+        else if (was_live)   studio_led_set(STUDIO_LED_SAVED,true);
+        else if (saved_file) studio_led_set(STUDIO_LED_SAVED, g_cfg.led_indicator);
+        else                 studio_led_set(STUDIO_LED_OFF,   true);
+    }
+
+    // Wait briefly for mic_thread to finalize stats & release USB interface cleanly
+    for (int w = 0; w < 30 && __atomic_load_n(&g_mic_session_busy, __ATOMIC_ACQUIRE); w++) {
+        svcSleepThread(10000000ULL);
+    }
+
+    write_status_log();
+}
+
+static uint64_t g_led_restore_at_ms = 0;
+
+static void record_highlight_marker(const char *src) {
+    if (__atomic_load_n(&g_rec_state, __ATOMIC_ACQUIRE) != REC_RECORDING) return;
+    if (!g_cur_file[0]) return;
+
+    uint64_t cur_ms = 0;
+    char mk_path[192];
+    mutexLock(&g_mkv_mutex);
+    if (!g_mkv.is_open) {
+        mutexUnlock(&g_mkv_mutex);
+        return;
+    }
+    cur_ms = g_mkv.last_video_ts_ms;
+    strncpy(mk_path, g_cur_file, sizeof(mk_path) - 20);
+    mk_path[sizeof(mk_path) - 20] = '\0';
+    mutexUnlock(&g_mkv_mutex);
+
+    size_t len = strlen(mk_path);
+    if (len > 4 && strcmp(mk_path + len - 4, ".mkv") == 0) {
+        mk_path[len - 4] = '\0';
+    }
+    strcat(mk_path, "_highlights.txt");
+
+    bool is_new = false;
+    struct stat st;
+    if (stat(mk_path, &st) != 0) is_new = true;
+
+    FILE *f = fopen(mk_path, "a");
+    if (f) {
+        g_session_highlights++;
+        if (is_new) {
+            fprintf(f, "# SwitchStudio Live Highlights - %s\n", g_cur_file);
+        }
+        unsigned hh = (unsigned)(cur_ms / 3600000ULL);
+        unsigned mm = (unsigned)((cur_ms / 60000ULL) % 60ULL);
+        unsigned ss = (unsigned)((cur_ms / 1000ULL) % 60ULL);
+        unsigned ms = (unsigned)(cur_ms % 1000ULL);
+        fprintf(f, "%02u:%02u:%02u.%03u  |  Highlight #%u  (%s)\n",
+                hh, mm, ss, ms, (unsigned)g_session_highlights, src ? src : "marker");
+        fflush(f);
+        fclose(f);
+
+        if (g_hidsys_ok && g_cfg.led_indicator) {
+            studio_led_set(STUDIO_LED_MARKER, true);
+            g_led_restore_at_ms = now_ms() + 400ULL;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async Non-Blocking microSD Disk Queue & Writer Thread (Core 3, priority 50)
+// Guarantees audio/mic/video capture NEVER stall waiting for microSD I/O!
+// ---------------------------------------------------------------------------
+static void disk_queue_attach(FILE *fp) {
+    mutexLock(&g_disk_mutex);
+    g_disk_fp      = fp;
+    g_disk_rd      = 0;
+    g_disk_wr      = 0;
+    g_disk_writing = false;
+    g_disk_err     = false;
+    mutexUnlock(&g_disk_mutex);
+}
+
+static bool disk_queue_write(void *ctx, const void *data, size_t len) {
+    (void)ctx;
+    if (!data || len == 0) return true;
+    const uint8_t *src = (const uint8_t *)data;
+    size_t rem = len;
+    int retries = 0;
+
+    while (rem > 0) {
+        mutexLock(&g_disk_mutex);
+        if (g_disk_err || !g_disk_fp) {
+            mutexUnlock(&g_disk_mutex);
+            return false;
+        }
+        size_t used = (g_disk_wr >= g_disk_rd)
+                          ? (g_disk_wr - g_disk_rd)
+                          : (DISK_RING_SIZE - g_disk_rd + g_disk_wr);
+        size_t free_sp = (DISK_RING_SIZE - 1) - used;
+        if (free_sp == 0) {
+            mutexUnlock(&g_disk_mutex);
+            eventFire(&g_disk_wake);
+            if (++retries > 400) return false; // > 800 ms SD freeze safety abort
+            svcSleepThread(2000000ULL);
+            continue;
+        }
+
+        size_t chunk = (rem < free_sp) ? rem : free_sp;
+        size_t first = DISK_RING_SIZE - g_disk_wr;
+        if (first > chunk) first = chunk;
+        memcpy(g_disk_ring + g_disk_wr, src, first);
+        if (chunk > first) {
+            memcpy(g_disk_ring, src + first, chunk - first);
+        }
+        g_disk_wr = (g_disk_wr + chunk) % DISK_RING_SIZE;
+
+        size_t new_used = used + chunk;
+        if (new_used > g_disk_peak_fill) g_disk_peak_fill = new_used;
+        mutexUnlock(&g_disk_mutex);
+
+        src += chunk;
+        rem -= chunk;
+        eventFire(&g_disk_wake);
+    }
+    return true;
+}
+
+static void disk_queue_flush_sync(void *ctx) {
+    (void)ctx;
+    eventFire(&g_disk_wake);
+    for (int i = 0; i < 2500; i++) { // Up to 5 seconds to drain <=384 KB to SD
+        mutexLock(&g_disk_mutex);
+        bool done = (g_disk_rd == g_disk_wr && !g_disk_writing) || g_disk_err || !g_disk_fp;
+        if (done) {
+            g_disk_fp = NULL;
+            mutexUnlock(&g_disk_mutex);
+            return;
+        }
+        mutexUnlock(&g_disk_mutex);
+        eventFire(&g_disk_wake);
+        svcSleepThread(2000000ULL);
+    }
+    mutexLock(&g_disk_mutex);
+    g_disk_fp = NULL;
+    mutexUnlock(&g_disk_mutex);
+}
+
+static void disk_thread_func(void *arg) {
+    (void)arg;
+    size_t bytes_since_flush = 0;
+
+    while (g_running) {
+        mutexLock(&g_disk_mutex);
+        size_t used = (g_disk_wr >= g_disk_rd)
+                          ? (g_disk_wr - g_disk_rd)
+                          : (DISK_RING_SIZE - g_disk_rd + g_disk_wr);
+        FILE *fp = g_disk_fp;
+        if (used == 0 || !fp || g_disk_err) {
+            mutexUnlock(&g_disk_mutex);
+            eventWait(&g_disk_wake, 25000000ULL);
+            continue;
+        }
+
+        size_t cur_rd = g_disk_rd;
+        size_t contig = (g_disk_wr > cur_rd) ? (g_disk_wr - cur_rd) : (DISK_RING_SIZE - cur_rd);
+        if (contig > 65536U) contig = 65536U; // 64 KB aligned sequential chunks
+        g_disk_writing = true;
+        mutexUnlock(&g_disk_mutex);
+
+        // Perform blocking SD card write with ZERO mutexes held!
+        size_t written = fwrite(g_disk_ring + cur_rd, 1, contig, fp);
+        bytes_since_flush += written;
+        if (bytes_since_flush >= (512 * 1024)) {
+            fflush(fp);
+            bytes_since_flush = 0;
+            g_disk_flushes++;
+        }
+
+        mutexLock(&g_disk_mutex);
+        if (written != contig) {
+            g_disk_err = true;
+        }
+        g_disk_rd = (cur_rd + contig) % DISK_RING_SIZE;
+        g_disk_writing = false;
+        mutexUnlock(&g_disk_mutex);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker Thread 1: Mic Capture (24-bit USB Isoch IN or audin:u fallback)
+// Opens dynamically ONLY while recording (never blocks games or boot!)
+// ---------------------------------------------------------------------------
+static void mic_thread_func(void *arg) {
+    (void)arg;
+    while (g_running) {
+        if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+            svcSleepThread(25000000ULL); // 25 ms idle
+            continue;
+        }
+
+        if (!g_rec_cfg.mic_enabled) {
+            snprintf(g_last_mic_info, sizeof(g_last_mic_info), "disabled_in_config");
+            while (g_running && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+                svcSleepThread(50000000ULL);
+            }
+            continue;
+        }
+
+        __atomic_store_n(&g_mic_session_busy, true, __ATOMIC_RELEASE);
+        uint64_t fg_aruid = get_foreground_aruid();
+        if (mic_open(&g_mic, g_mic_raw_pool, fg_aruid) && mic_start(&g_mic)) {
+            if (g_mic.using_usb_mic) {
+                snprintf(g_last_mic_info, sizeof(g_last_mic_info),
+                         "OK USB %04X:%04X if#%u EP=0x%02X %uHz %uch %ubit fu=%u(mute=%d)",
+                         (unsigned)g_mic.usb.vid, (unsigned)g_mic.usb.pid,
+                         (unsigned)g_mic.usb.ifnum, (unsigned)g_mic.usb.ep_addr,
+                         (unsigned)g_mic.sample_rate, (unsigned)g_mic.channel_count,
+                         (unsigned)g_mic.usb.bit_resolution,
+                         (unsigned)g_mic.usb.fu_id, g_mic.usb.fu_muted_before ? 1 : 0);
+            } else {
+                snprintf(g_last_mic_info, sizeof(g_last_mic_info),
+                         "OK AUDIN dev='%.32s' %uHz %uch aruid=0x%llX (list=%u filt=%u)",
+                         g_mic.device_name[0] ? g_mic.device_name : "default",
+                         (unsigned)g_mic.sample_rate,
+                         (unsigned)g_mic.channel_count,
+                         (unsigned long long)g_mic.used_aruid,
+                         (unsigned)g_mic.listed_count,
+                         (unsigned)g_mic.filtered_count);
+            }
+            __atomic_store_n(&g_mic_active, true, __ATOMIC_RELEASE);
+
+            while (g_running && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+                int res = mic_poll_once(&g_mic, 20000000ULL); // 20 ms wait
+                if (res < 0) {
+                    // Headset unplugged mid-recording -> stop mic gracefully, keep game recording!
+                    snprintf(g_last_mic_info, sizeof(g_last_mic_info),
+                             "UNPLUGGED_OR_ERR (%s) rc=0x%X bufs=%u err=%u",
+                             g_mic.using_usb_mic ? "USB" : "AUDIN",
+                             (unsigned)g_mic.last_rc, (unsigned)g_mic.buffers_captured,
+                             (unsigned)g_mic.capture_errors);
+                    break;
+                }
+                int32_t v = g_mic.peak_vu;
+                if (v > g_mic_peak_session) g_mic_peak_session = v;
+            }
+
+            __atomic_store_n(&g_mic_active, false, __ATOMIC_RELEASE);
+            if (g_mic.using_usb_mic) {
+                snprintf(g_last_mic_info, sizeof(g_last_mic_info),
+                         "OK USB %04X:%04X %ubit %uHz batches=%u urbs=%u err=%u peak=%d s24=%d hw=%d->%d",
+                         (unsigned)g_mic.usb.vid, (unsigned)g_mic.usb.pid,
+                         (unsigned)g_mic.usb.bit_resolution, (unsigned)g_mic.sample_rate,
+                         (unsigned)g_mic.usb.batches_ok, (unsigned)g_mic.usb.urbs_ok,
+                         (unsigned)g_mic.usb.urbs_err, (int)g_mic_peak_session,
+                         (int)g_mic.usb.peak_s24,
+                         (int)g_mic.usb.fu_vol_before, (int)g_mic.usb.fu_vol_cur);
+            } else {
+                snprintf(g_last_mic_info, sizeof(g_last_mic_info),
+                         "OK AUDIN dev='%.32s' %uHz %uch bufs=%u gain=%.1f->%.1f peak=%d",
+                         g_mic.device_name[0] ? g_mic.device_name : "default",
+                         (unsigned)g_mic.sample_rate, (unsigned)g_mic.channel_count,
+                         (unsigned)g_mic.buffers_captured,
+                         g_mic.device_gain_before, g_mic.device_gain_after,
+                         (int)g_mic_peak_session);
+            }
+            mic_close(&g_mic);
+            __atomic_store_n(&g_mic_session_busy, false, __ATOMIC_RELEASE);
+        } else {
+            snprintf(g_last_mic_info, sizeof(g_last_mic_info),
+                     "NO_MIC audin=0x%X usb_q=0x%X usb_as=%u usb_ep=0x%X listed=%u",
+                     (unsigned)g_mic.last_rc, (unsigned)g_mic.usb.query_rc,
+                     (unsigned)g_mic.usb.avail_as_count, (unsigned)g_mic.usb.open_ep_rc,
+                     (unsigned)g_mic.listed_count);
+            mic_close(&g_mic);
+            __atomic_store_n(&g_mic_session_busy, false, __ATOMIC_RELEASE);
+            // Wait until this recording finishes before trying again on next recording
+            while (g_running && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+                svcSleepThread(100000000ULL);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker Thread 2: Video Capture (grc:d GrcStream_Video -> H.264 NAL -> MKV)
+// ---------------------------------------------------------------------------
+static void video_thread_func(void *arg) {
+    (void)arg;
+    while (g_running) {
+        if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+            eventWait(&g_start_event, 100000000ULL);
+            continue;
+        }
+
+        u32 sz = 0;
+        u64 ts_us = 0;
+        Result rc = studio_grcd_transfer_video(&g_grcd, g_video_buf, GRCD_VIDEO_BUF_SIZE, &sz, &ts_us);
+
+        // If recording was stopped while blocked in grcdTransfer, discard cleanly!
+        if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+
+        if (R_FAILED(rc) || sz <= 4) {
+            g_video_drops++;
+            svcSleepThread(5000000ULL);
+            continue;
+        }
+
+        // Verify Annex-B 00 00 00 01 start code
+        if (!(g_video_buf[0] == 0 && g_video_buf[1] == 0 && g_video_buf[2] == 0 && g_video_buf[3] == 1)) {
+            g_video_drops++;
+            continue;
+        }
+
+        uint8_t nal_type = g_video_buf[4] & 0x1F;
+        __atomic_store_n(&g_last_activity_ms, now_ms(), __ATOMIC_RELEASE);
+
+        // Capture SPS/PPS if the game happens to emit them
+        if (nal_type == 7 && (sz - 4) <= sizeof(g_dyn_sps)) {
+            memcpy(g_dyn_sps, g_video_buf + 4, sz - 4);
+            g_dyn_sps_len = sz - 4;
+            continue;
+        }
+        if (nal_type == 8 && (sz - 4) <= sizeof(g_dyn_pps)) {
+            memcpy(g_dyn_pps, g_video_buf + 4, sz - 4);
+            g_dyn_pps_len = sz - 4;
+            continue;
+        }
+
+        if (nal_type != 5 && nal_type != 1) {
+            continue; // Skip SEI/AUD
+        }
+
+        bool is_idr = (nal_type == 5);
+        int st = __atomic_load_n(&g_rec_state, __ATOMIC_ACQUIRE);
+
+        if (g_live) {
+            // A live session never opens an MKV or depends on free SD space.
+            // If mic is enabled, give it up to 1.5s to come online; otherwise stream Game Audio cleanly!
+            bool wait_mic = g_rec_cfg.mic_enabled &&
+                            !__atomic_load_n(&g_mic_active,__ATOMIC_ACQUIRE) &&
+                            (now_ms() - g_live_start_ms < 1500ULL);
+            if (st==REC_WAITING_IDR && (!is_idr || wait_mic)) continue;
+            mutexLock(&g_mkv_mutex);
+            if (g_live && __atomic_load_n(&g_want_record,__ATOMIC_ACQUIRE)) {
+                if (st==REC_WAITING_IDR) {
+                    mic_ring_trim(&g_mic,2048);
+                    g_base_ts_us=ts_us;
+                    g_pts_offset_ms=0;
+                    g_audio_anchored=false;
+                    g_audio_written_frames=0;
+                } else if (ts_us<g_base_ts_us || ts_us>g_last_raw_vts_us+5000000ULL) {
+                    g_base_ts_us=ts_us;
+                    g_pts_offset_ms=g_live_last_video_ms+33;
+                }
+                g_last_raw_vts_us=ts_us;
+                g_live_last_video_ms=g_pts_offset_ms+(ts_us-g_base_ts_us)/1000;
+                yt_video(g_video_buf,sz,g_live_last_video_ms,g_dyn_sps,g_dyn_sps_len,g_dyn_pps,g_dyn_pps_len);
+                __atomic_store_n(&g_rec_state,REC_RECORDING,__ATOMIC_RELEASE);
+            }
+            mutexUnlock(&g_mkv_mutex);
+            continue;
+        }
+        if (st == REC_WAITING_IDR) {
+            if (!is_idr) continue; // Wait for clean IDR keyframe to start MKV at t=0ms!
+
+            bool opened_now = false;
+            mutexLock(&g_mkv_mutex);
+            if (__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&g_rec_state, __ATOMIC_RELAXED) == REC_WAITING_IDR) {
+
+                generate_output_path(g_cur_file, sizeof(g_cur_file));
+                const uint8_t *sps = (g_dyn_sps_len >= 4) ? g_dyn_sps : NULL;
+                const uint8_t *pps = (g_dyn_pps_len >= 2) ? g_dyn_pps : NULL;
+
+                if (mkv_open(&g_mkv, g_cur_file, g_mkv_io_buf, sizeof(g_mkv_io_buf),
+                             g_rec_cfg.dual_audio_track,
+                             sps, g_dyn_sps_len, pps, g_dyn_pps_len, 1280, 720)) {
+                    disk_queue_attach(g_mkv.fp);
+                    mkv_set_async_writer(&g_mkv, disk_queue_write, disk_queue_flush_sync, NULL);
+                    if (__atomic_load_n(&g_mic_active, __ATOMIC_ACQUIRE)) {
+                        mic_ring_trim(&g_mic, 2048); // Rock-solid 42 ms voice cushion -> 0 underruns!
+                    }
+                    g_base_ts_us           = ts_us;
+                    g_pts_offset_ms        = 0;
+                    g_last_raw_vts_us      = ts_us;
+                    g_audio_anchored       = false;
+                    g_audio_anchor_ms      = 0;
+                    g_audio_written_frames = 0;
+                    mkv_write_video_nal(&g_mkv, g_video_buf, sz, 0, true);
+                    __atomic_store_n(&g_rec_state, REC_RECORDING, __ATOMIC_RELEASE);
+                    opened_now = true;
+                } else {
+                    g_request_auto_stop = true;
+                }
+            }
+            mutexUnlock(&g_mkv_mutex);
+            // Call hidsys LED IPC OUTSIDE g_mkv_mutex!
+            if (opened_now && g_hidsys_ok) {
+                studio_led_set(STUDIO_LED_RECORDING, g_rec_cfg.led_indicator);
+            }
+            continue;
+        }
+
+        if (st == REC_RECORDING) {
+            mutexLock(&g_mkv_mutex);
+            if (g_mkv.is_open && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+                // Seamless loading-screen / applet / clock-reset continuity:
+                // Never kill a recording if grc:d pauses >5s or resets ts_us across a scene load!
+                if (ts_us < g_base_ts_us || ts_us > g_last_raw_vts_us + 5000000ULL) {
+                    g_pts_offset_ms = g_mkv.last_video_ts_ms + 33ULL;
+                    g_base_ts_us    = ts_us;
+                }
+                g_last_raw_vts_us = ts_us;
+
+                // FAT32 4 GB safety: seamlessly split to a fresh .mkv on the next IDR keyframe at ~3.63 GB!
+                if (is_idr && g_mkv.bytes_written >= STUDIO_FAT32_SPLIT_BYTES) {
+                    mkv_close(&g_mkv);
+                    g_total_recordings++;
+                    generate_output_path(g_cur_file, sizeof(g_cur_file));
+                    const uint8_t *sps = (g_dyn_sps_len >= 4) ? g_dyn_sps : NULL;
+                    const uint8_t *pps = (g_dyn_pps_len >= 2) ? g_dyn_pps : NULL;
+                    if (mkv_open(&g_mkv, g_cur_file, g_mkv_io_buf, sizeof(g_mkv_io_buf),
+                                 g_rec_cfg.dual_audio_track,
+                                 sps, g_dyn_sps_len, pps, g_dyn_pps_len, 1280, 720)) {
+                        disk_queue_attach(g_mkv.fp);
+                        mkv_set_async_writer(&g_mkv, disk_queue_write, disk_queue_flush_sync, NULL);
+                        g_base_ts_us           = ts_us;
+                        g_pts_offset_ms        = 0;
+                        g_audio_anchored       = false;
+                        g_audio_anchor_ms      = 0;
+                        g_audio_written_frames = 0;
+                        g_session_highlights   = 0;
+                    } else {
+                        g_request_auto_stop = true;
+                    }
+                }
+                if (g_mkv.is_open) {
+                    uint64_t pts_ms = g_pts_offset_ms + (ts_us - g_base_ts_us) / 1000ULL;
+                    if (!mkv_write_video_nal(&g_mkv, g_video_buf, sz, pts_ms, is_idr)) {
+                        g_request_auto_stop = true;
+                    }
+                }
+            }
+            mutexUnlock(&g_mkv_mutex);
+        }
+    }
+}
+
+// Helper: pulls `chunk` samples from live mic, mixes with `game_pcm`, and writes seamlessly to MKV.
+static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts_ms) {
+    const int16_t *mic_ptr = NULL;
+    if (__atomic_load_n(&g_mic_active, __ATOMIC_ACQUIRE)) {
+        size_t got = mic_ring_read(&g_mic, g_mic_tmp_mono, chunk);
+        if (got < chunk) {
+            g_mic_underruns++;
+            int16_t tail = (got > 0) ? g_mic_tmp_mono[got - 1] : 0;
+            size_t miss = chunk - got;
+            for (size_t k = 0; k < miss; k++) {
+                g_mic_tmp_mono[got + k] = (k < 16) ? (int16_t)(((int32_t)tail * (int32_t)(16 - k)) / 16) : 0;
+            }
+        }
+        mic_ptr = g_mic_tmp_mono;
+    }
+
+    studio_mixer_process(&g_mixer,
+                         game_pcm,
+                         mic_ptr,
+                         chunk,
+                         g_rec_cfg.game_vol_pct,
+                         g_rec_cfg.mic_gain_pct,
+                         g_rec_cfg.noise_gate_pct,
+                         g_rec_cfg.auto_duck_pct,
+                         g_rec_cfg.voice_pro_dsp,
+                         g_mix_out_stereo,
+                         g_rec_cfg.dual_audio_track ? g_mic_iso_mono : NULL);
+
+    mutexLock(&g_mkv_mutex);
+    if (g_live && __atomic_load_n(&g_want_record,__ATOMIC_ACQUIRE)) {
+        yt_audio(g_mix_out_stereo,chunk,pts_ms);
+    } else if (g_mkv.is_open && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+        if (!mkv_write_audio_mix(&g_mkv, g_mix_out_stereo, chunk * 2 * sizeof(int16_t), pts_ms)) {
+            g_request_auto_stop = true;
+        } else if (g_rec_cfg.dual_audio_track) {
+            if (!mkv_write_audio_mic(&g_mkv, g_mic_iso_mono, chunk * sizeof(int16_t), pts_ms)) {
+                g_request_auto_stop = true;
+            }
+        }
+    }
+    mutexUnlock(&g_mkv_mutex);
+}
+
+// ---------------------------------------------------------------------------
+// Worker Thread 3: Audio Capture + Real-time Studio Mix (grc:d + Mic -> MKV)
+// Guarantees 100% continuous gapless audio & monotonic 21.33ms MKV timestamps!
+// ---------------------------------------------------------------------------
+static void audio_thread_func(void *arg) {
+    (void)arg;
+    while (g_running) {
+        if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+            eventWait(&g_start_event, 100000000ULL);
+            continue;
+        }
+
+        u32 sz = 0;
+        u64 ts_us = 0;
+        Result rc = studio_grcd_transfer_audio(&g_grcd, g_audio_buf, GRCD_AUDIO_BUF_SIZE, &sz, &ts_us);
+
+        if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+
+        if (R_FAILED(rc) || sz < 4) {
+            g_audio_errors++;
+            svcSleepThread(5000000ULL);
+            continue;
+        }
+
+        // Discard game audio until the first IDR keyframe has opened the MKV
+        if (__atomic_load_n(&g_rec_state, __ATOMIC_ACQUIRE) != REC_RECORDING) {
+            continue;
+        }
+
+        __atomic_store_n(&g_last_activity_ms, now_ms(), __ATOMIC_RELEASE);
+
+        // Read timeline anchor cleanly under g_mkv_mutex
+        mutexLock(&g_mkv_mutex);
+        uint64_t base_us = g_base_ts_us;
+        uint64_t off_ms  = g_pts_offset_ms;
+        bool     open_ok = g_live || g_mkv.is_open;
+        mutexUnlock(&g_mkv_mutex);
+
+        if (!open_ok || ts_us < base_us) {
+            continue; // Pre-IDR or pre-reanchor audio frame
+        }
+
+        // Track raw grc:d drops (for diagnostics)
+        if (g_last_raw_ats_us > 0 && ts_us > g_last_raw_ats_us + 12000ULL) {
+            g_audio_gaps++;
+        }
+
+        uint64_t actual_pts_ms = off_ms + (ts_us - base_us) / 1000ULL;
+
+        if (!g_audio_anchored) {
+            g_audio_anchored       = true;
+            g_audio_anchor_ms      = actual_pts_ms;
+            g_audio_written_frames = 0;
+        } else {
+            uint64_t expected_ms = g_audio_anchor_ms + (g_audio_written_frames * 1000ULL) / 48000ULL;
+            if (actual_pts_ms > expected_ms + 15ULL) {
+                uint64_t gap_ms = actual_pts_ms - expected_ms;
+                if (gap_ms <= 500ULL) {
+                    // Fill any grc:d gap (1+ dropped packets) with silent game + 100% LIVE CONTINUOUS MIC VOICE!
+                    // Eliminates every silent hole in VLC/Windows/Premiere!
+                    uint64_t miss_pkts = (gap_ms + 10ULL) / 21ULL;
+                    if (miss_pkts > 20ULL) miss_pkts = 20ULL;
+                    for (uint64_t f = 0; f < miss_pkts && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE); f++) {
+                        uint64_t fill_pts = g_audio_anchor_ms + (g_audio_written_frames * 1000ULL) / 48000ULL;
+                        emit_audio_chunk(g_zero_game_stereo, 1024, fill_pts);
+                        g_audio_written_frames += 1024ULL;
+                        g_audio_filled++;
+                    }
+                } else {
+                    // Long loading-screen pause (>500 ms) -> cleanly re-anchor audio clock to video!
+                    g_audio_anchor_ms      = actual_pts_ms;
+                    g_audio_written_frames = 0;
+                }
+            } else if (expected_ms > actual_pts_ms + 250ULL) {
+                // Video clock re-anchored backwards -> re-sync cleanly
+                g_audio_anchor_ms      = actual_pts_ms;
+                g_audio_written_frames = 0;
+            }
+        }
+
+        size_t total_frames = sz / (2 * sizeof(int16_t));
+        const int16_t *game_src = (const int16_t *)g_audio_buf;
+        size_t off = 0;
+
+        while (off < total_frames) {
+            size_t chunk = total_frames - off;
+            if (chunk > 1024) chunk = 1024;
+            uint64_t pkt_pts = g_audio_anchor_ms + (g_audio_written_frames * 1000ULL) / 48000ULL;
+            emit_audio_chunk(game_src + off * 2, chunk, pkt_pts);
+            g_audio_written_frames += (uint64_t)chunk;
+            off += chunk;
+        }
+        g_last_raw_ats_us = ts_us + ((uint64_t)total_frames * 1000000ULL) / 48000ULL;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote command file check (for companion app Reload / Start / Stop)
+// ---------------------------------------------------------------------------
+static void check_command_file(void) {
+    FILE *f = fopen("sdmc:/config/switchstudio/cmd.txt", "r");
+    if (!f) return;
+    char cmd[32] = {0};
+    if (fgets(cmd, sizeof(cmd), f)) {
+        fclose(f);
+        remove("sdmc:/config/switchstudio/cmd.txt");
+        if (strncmp(cmd, "START", 5) == 0) {
+            if (!g_want_record) start_recording("cmd");
+        } else if (strncmp(cmd, "STOP", 4) == 0) {
+            if (g_want_record) stop_recording("cmd_stop", false);
+        } else if (strncmp(cmd, "TOGGLE", 6) == 0) {
+            if (g_want_record) stop_recording("cmd_toggle", false);
+            else start_recording("cmd_toggle");
+        } else if (strncmp(cmd, "RELOAD", 6) == 0) {
+            studio_config_load(&g_cfg);
+            usbhs_mitm_set_universal(g_cfg.usb_mic_universal);
+            yt_set_default_target((unsigned)g_cfg.live_platform, g_cfg.live_custom_url);
+            write_status_log();
+        }
+    } else {
+        fclose(f);
+        remove("sdmc:/config/switchstudio/cmd.txt");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Daemon Loop (Core 3, 50 Hz input + watchdog + LED refresh)
+// ---------------------------------------------------------------------------
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+
+    // -----------------------------------------------------------------------
+    // 1. ANTI-BOOTLOOP DEAD-MAN'S SWITCH (IMMEDIATELY AT BOOT, BEFORE SLEEP!)
+    //    Because mitm.lst declares a future MITM for "usb:hs", audio/hid wait
+    //    until we either install the MITM or call ClearFutureMitm.
+    //    If boot_pending.flag already exists on SD -> clear future MITM right
+    //    away and enter passive SAFE MODE so the console ALWAYS boots stock!
+    // -----------------------------------------------------------------------
+    if (g_fs_ok) {
+        mkdir("sdmc:/config", 0777);
+        mkdir(STUDIO_DIR_CONFIG, 0777);
+        struct stat guard_st;
+        if (stat(STUDIO_BOOT_GUARD_PATH, &guard_st) == 0) {
+            usbhs_mitm_clear_future_only();
+            remove(STUDIO_BOOT_GUARD_PATH);
+            snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "SAFE_MODE_BOOTLOOP_PREVENTED");
+            studio_config_defaults(&g_cfg);
+            write_status_log();
+            while (g_running) {
+                svcSleepThread(1000000000ULL); // Passive 1s sleep, zero hardware/service touch
+            }
+            return 0;
+        }
+        FILE *gf = fopen(STUDIO_BOOT_GUARD_PATH, "w");
+        if (gf) {
+            fprintf(gf, "booting\n");
+            fflush(gf);
+            fclose(gf);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. INSTALL usb:hs MITM IMMEDIATELY (< 5 ms!) & CLEAR FUTURE DECLARATION
+    //    Intercepts ONLY audio (0100000000000014) to reserve 24-bit USB mics
+    //    (e.g. Razer BlackShark V3 X if#3) while keeping Speaker (if#2) native!
+    // -----------------------------------------------------------------------
+    usbhs_mitm_start();
+
+    // 3. Wait 3 seconds after MITM is live so AM / HID / Audio finish booting
+    svcSleepThread(3000000000ULL);
+
+    mutexInit(&g_mkv_mutex);
+    mutexInit(&g_disk_mutex);
+    eventCreate(&g_start_event, false);
+    eventCreate(&g_disk_wake, true);
+    studio_grcd_init(&g_grcd);
+
+    // Load or create default config.ini
+    if (!studio_config_load(&g_cfg)) {
+        studio_config_save(&g_cfg);
+    }
+    usbhs_mitm_set_universal(g_cfg.usb_mic_universal);
+    yt_set_default_target((unsigned)g_cfg.live_platform, g_cfg.live_custom_url);
+
+    // Retry HID and HIDSYS init cleanly (up to 10 seconds)
+    for (int i = 0; i < 20 && (!g_hid_ok || !g_hidsys_ok); i++) {
+        if (!g_hid_ok && R_SUCCEEDED(hidInitialize())) g_hid_ok = true;
+        if (!g_hidsys_ok && R_SUCCEEDED(hidsysInitialize())) g_hidsys_ok = true;
+        if (g_hid_ok && g_hidsys_ok) break;
+        svcSleepThread(500000000ULL);
+    }
+
+    PadState pad;
+    memset(&pad, 0, sizeof(pad));
+    if (g_hidsys_ok) {
+        g_hidsys_input_rc = safe_enable_sysmodule_input();
+    }
+    if (g_hid_ok) {
+        g_npad_init_rc = safe_init_npad();
+        padInitializeAny(&pad);
+    }
+
+    write_status_log();
+
+    // Launch worker threads on Core 3 (strict real-time priority hierarchy: MITM 36 > Audio 40 > Mic 41 > Video 43 > Main 48 > Disk 50!)
+    Thread t_video, t_audio, t_mic, t_disk;
+    bool audio_started = R_SUCCEEDED(threadCreate(&t_audio, audio_thread_func, NULL, NULL, 0x6000, 40, 3)) &&
+                         R_SUCCEEDED(threadStart(&t_audio));
+    bool mic_started   = R_SUCCEEDED(threadCreate(&t_mic,   mic_thread_func,   NULL, NULL, 0x4000, 41, 3)) &&
+                         R_SUCCEEDED(threadStart(&t_mic));
+    bool video_started = R_SUCCEEDED(threadCreate(&t_video, video_thread_func, NULL, NULL, 0x4000, 43, 3)) &&
+                         R_SUCCEEDED(threadStart(&t_video));
+    bool disk_started  = R_SUCCEEDED(threadCreate(&t_disk,  disk_thread_func,  NULL, NULL, 0x4000, 50, 3)) &&
+                         R_SUCCEEDED(threadStart(&t_disk));
+
+    g_capture_ok=video_started && audio_started && mic_started && disk_started;
+    if (!g_capture_ok) {
+        snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "thread_start_partial_v%d_a%d_m%d_d%d",
+                 video_started, audio_started, mic_started, disk_started);
+        write_status_log();
+    }
+
+    // Boot stabilized cleanly -> disarm anti-bootloop guard after 3s of live loop
+    bool boot_guard_cleared = false;
+    uint64_t boot_stable_deadline_ms = now_ms() + 3000ULL;
+
+    // Capture button double-tap + single-tap highlight tracker (read-only from HID shared memory)
+    bool cap_primed = false;
+    u64  last_cap_sampling = 0;
+    bool cap_was_down = false;
+    uint64_t last_cap_tap_ms = 0;
+    bool cap_single_pending = false;
+
+    // Combo edge trackers
+    bool combo_was_held = false;
+    bool marker_combo_was_held = false;
+    uint64_t last_toggle_ms = 0;
+    uint64_t last_marker_ms = 0;
+    uint64_t last_log_ms = 0;
+    uint64_t last_led_refresh_ms = 0;
+    uint64_t last_disk_check_ms = 0;
+    uint64_t last_cmd_check_ms = 0;
+    uint64_t live_hold=0, live_log=0;
+    bool live_fired=false;
+    unsigned prev_live_state=0;
+
+    while (g_running) {
+        uint64_t t_now = now_ms();
+
+        // Disarm boot_pending.flag once 3s of live loop stability has passed
+        if (!boot_guard_cleared && t_now >= boot_stable_deadline_ms) {
+            boot_guard_cleared = true;
+            if (g_fs_ok) remove(STUDIO_BOOT_GUARD_PATH);
+            yt_setup(g_disk_ring);
+            write_status_log();
+        }
+        if (boot_guard_cleared) yt_control(g_want_record);
+
+        // 1. Poll button triggers (50 Hz) — guarded against NULL shmem (zero abort!)
+        if (g_hid_ok && hidGetSharedmemAddr() != NULL) {
+            // 1a. Silent combo via Npad (e.g. L + R + DPad-Up)
+            padUpdate(&pad);
+            u64 held = padGetButtons(&pad);
+            const u64 live_mask=HidNpadButton_L|HidNpadButton_R|HidNpadButton_Down;
+            if ((held & live_mask)!=live_mask) {
+                live_hold=0; live_fired=false;
+            } else if (!live_fired && (g_live || (!g_want_record && yt_armed()))) {
+                if (!live_hold) live_hold=t_now;
+                if (t_now-live_hold>=1500) {
+                    live_fired=true;
+                    if (g_live) stop_recording("live_user_stop",false);
+                    else start_recording("youtube");
+                    cap_single_pending=false;
+                    last_toggle_ms=t_now;
+                }
+            }
+            u64 mask = studio_combo_mask(g_cfg.combo_preset);
+            if (mask != 0 && !g_live) {
+                bool combo_now = ((held & mask) == mask);
+                if (combo_now && !combo_was_held && (t_now - last_toggle_ms) > 1200ULL) {
+                    g_combo_events_seen++;
+                    last_toggle_ms = t_now;
+                    cap_single_pending = false;
+                    if (g_want_record) stop_recording("user_combo", false);
+                    else               start_recording("combo");
+                }
+                combo_was_held = combo_now;
+            }
+
+            // 1b. Live Highlight Marker combo (L + R + DPad-Right while recording!)
+            {
+                const u64 mk_mask = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Right;
+                bool mk_now = ((held & mk_mask) == mk_mask);
+                if (mk_now && !marker_combo_was_held &&
+                    g_rec_state == REC_RECORDING && (t_now - last_marker_ms) > 1000ULL) {
+                    last_marker_ms = t_now;
+                    record_highlight_marker("L+R+Right");
+                }
+                marker_combo_was_held = mk_now;
+            }
+
+            // 1c. Native Capture Button Double-Tap (< 650 ms => toggle rec; single tap while recording => highlight!)
+            if (g_cfg.trigger_capture_doubletap && !g_live) {
+                HidCaptureButtonState cap_states[16];
+                size_t n = hidGetCaptureButtonStates(cap_states, 16);
+                if (n > 0) {
+                    if (!cap_primed) {
+                        last_cap_sampling = cap_states[0].sampling_number;
+                        cap_was_down = (cap_states[0].buttons != 0);
+                        cap_primed = true;
+                    } else {
+                        for (int i = (int)n - 1; i >= 0; i--) {
+                            if (cap_states[i].sampling_number <= last_cap_sampling) continue;
+                            last_cap_sampling = cap_states[i].sampling_number;
+                            bool down = (cap_states[i].buttons != 0);
+                            if (down && !cap_was_down) {
+                                g_cap_events_seen++;
+                                if (last_cap_tap_ms > 0 && (t_now - last_cap_tap_ms) <= 650ULL &&
+                                    (t_now - last_toggle_ms) > 1200ULL) {
+                                    last_cap_tap_ms = 0;
+                                    cap_single_pending = false;
+                                    last_toggle_ms = t_now;
+                                    if (g_want_record) stop_recording("user_capture_2x", false);
+                                    else               start_recording("capture_2x");
+                                } else {
+                                    last_cap_tap_ms = t_now;
+                                    if (g_rec_state == REC_RECORDING) {
+                                        cap_single_pending = true;
+                                    }
+                                }
+                            }
+                            cap_was_down = down;
+                        }
+                    }
+                }
+            }
+
+            // Commit single-tap Capture as Highlight Marker once 680 ms window passes without 2nd tap
+            if (cap_single_pending && (t_now - last_cap_tap_ms) > 680ULL) {
+                cap_single_pending = false;
+                if (g_rec_state == REC_RECORDING && (t_now - last_marker_ms) > 1000ULL) {
+                    last_marker_ms = t_now;
+                    record_highlight_marker("capture_btn");
+                }
+            }
+        }
+
+        // Restore breathing LED smoothly after a highlight marker confirmation flash
+        if (g_led_restore_at_ms > 0 && t_now >= g_led_restore_at_ms) {
+            g_led_restore_at_ms = 0;
+            if (g_hidsys_ok && g_cfg.led_indicator && g_rec_state == REC_RECORDING) {
+                studio_led_set(STUDIO_LED_RECORDING, true);
+            }
+        }
+
+        // 2. Check remote command file every 250 ms ONLY when idle (ZERO SD contention while recording!)
+        if (!g_want_record && (t_now - last_cmd_check_ms >= 250ULL)) {
+            last_cmd_check_ms = t_now;
+            check_command_file();
+        }
+
+        // 3. Active recording watchdogs (sleep/idle, game switch, disk space, LED keepalive)
+        if (g_want_record && g_live) {
+            uint64_t last=__atomic_load_n(&g_last_activity_ms,__ATOMIC_ACQUIRE);
+            uint64_t t=now_ms();
+            if (!yt_finished()) {
+                if (g_rec_state==REC_WAITING_IDR && t-g_live_start_ms>20000)
+                    yt_fail(43);
+                else if (t>last && t-last>45000) yt_fail(44);
+            }
+            unsigned s=yt_state();
+            if (yt_finished()) {
+                stop_recording(s==L_PASSED ? "rehearsal_ok" : s==L_ERROR ? "live_error" : "live_cancel",s==L_ERROR);
+                prev_live_state=0;
+            } else if (s!=prev_live_state || t-live_log>5000) {
+                if (g_hidsys_ok && (s!=prev_live_state || t-last_led_refresh_ms>25000)) {
+                    studio_led_set(s==L_ON || s==L_CHECK ? STUDIO_LED_RECORDING : STUDIO_LED_WAITING,true);
+                    last_led_refresh_ms=t;
+                }
+                prev_live_state=s;
+                live_log=t;
+                write_status_log();
+            }
+        } else if (g_want_record) {
+            uint64_t last_act = __atomic_load_n(&g_last_activity_ms, __ATOMIC_ACQUIRE);
+            uint64_t now_chk  = now_ms();
+            if (g_request_auto_stop) {
+                stop_recording("game_switch_or_io_err", false);
+            } else if (g_rec_state == REC_RECORDING &&
+                       now_chk > last_act &&
+                       (now_chk - last_act) >= (uint64_t)g_rec_cfg.auto_stop_idle_sec * 1000ULL) {
+                stop_recording("auto_stop_idle_or_sleep", false);
+            } else if (now_chk > last_disk_check_ms && (now_chk - last_disk_check_ms) >= 30000ULL) {
+                last_disk_check_ms = now_chk;
+                if (get_sd_free_mb() < 200ULL) {
+                    stop_recording("auto_stop_sd_low", true);
+                }
+            }
+
+            // Refresh HOME LED every 25s in case controller reconnected mid-recording
+            if (g_hidsys_ok && g_cfg.led_indicator && (now_chk > last_led_refresh_ms) &&
+                (now_chk - last_led_refresh_ms >= 25000ULL)) {
+                last_led_refresh_ms = now_chk;
+                studio_led_set(g_rec_state == REC_RECORDING ? STUDIO_LED_RECORDING : STUDIO_LED_WAITING, true);
+            }
+        } else {
+            // Idle status heartbeat every 30s (only if events happened or startup)
+            if (t_now - last_log_ms >= 30000ULL) {
+                last_log_ms = t_now;
+                write_status_log();
+            }
+        }
+
+        svcSleepThread(20000000ULL); // 20 ms (50 Hz)
+    }
+
+    stop_recording("shutdown", false);
+    studio_grcd_close(&g_grcd);
+    eventClose(&g_start_event);
+    return 0;
+}

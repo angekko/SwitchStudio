@@ -1,0 +1,30 @@
+# Build artifacts
+build/
+**/build/
+exefs_out/
+release/
+*.o
+*.d
+*.a
+*.elf
+*.nro
+*.nsp
+*.nso
+*.nacp
+*.map
+*.lst
+!sysmodule/mitm.lst
+
+# Local logs, captures, backups, IDE files
+*.log
+*.mkv
+*.mp4
+*.wav
+*.tmp
+*.bak
+backups/
+.vscode/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

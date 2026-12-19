@@ -1,0 +1,46 @@
+name: Build SwitchStudio
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host unit tests
+        run: make test
+
+      - name: Build sys-studio and SwitchStudio
+        run: |
+          export PATH="$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH"
+          make release
+
+      - name: Anti-brick ELF audit (zero fatalThrow / diagAbort)
+        run: |
+          export PATH="$DEVKITPRO/devkitA64/bin:$PATH"
+          aarch64-none-elf-size sysmodule/sys-studio.elf app/SwitchStudio.elf
+          if aarch64-none-elf-nm -u sysmodule/build/*.o | grep -E "fatalThrow|diagAbort"; then
+            echo "ERROR: Forbidden abort symbol found in sysmodule!"
+            exit 1
+          fi
+          echo "Audit passed: 0 fatalThrow / 0 diagAbort in sys-studio."
+
+      - name: Package SD release archive
+        run: |
+          cd release/sd
+          zip -r ../SwitchStudio-release.zip atmosphere switch
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwitchStudio-release
+          path: release/SwitchStudio-release.zip

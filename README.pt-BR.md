@@ -1,0 +1,120 @@
+<div align="center">
+
+<img src="app/icon.jpg" alt="SwitchStudio Logo" width="128" height="128" style="border-radius: 24px;" />
+
+# SwitchStudio
+
+**Gravador de Gameplay 720p30 Standalone, Estúdio de Microfone USB Broadcast & Live Stream Direto no Nintendo Switch (Atmosphère CFW)**
+
+**Zero PC · Zero Placa de Captura · Zero OBS**
+
+[![Build SwitchStudio](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml/badge.svg)](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml)
+![Versão](https://img.shields.io/badge/vers%C3%A3o-v3.2.0%20%2F%20sys--studio%20v1.4.0-00d8ff?style=flat)
+![Plataforma](https://img.shields.io/badge/plataforma-Nintendo%20Switch%20(Atmosph%C3%A8re)-e60012?style=flat)
+![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-green?style=flat)
+
+[🇺🇸 English](README.md) · 🇧🇷 **Português (Brasil)**
+
+</div>
+
+---
+
+## O que é o SwitchStudio?
+
+O **SwitchStudio** transforma o seu Nintendo Switch (com Atmosphère CFW) em um **estúdio completo de gravação e transmissão ao vivo 100% independente**.
+
+Grave horas de gameplay em 720p30 com áudio em duas trilhas direto no microSD, OU faça **live stream direto do Switch pelo Wi-Fi** para **YouTube, Twitch, Kick ou servidor RTMP/RTMPS personalizado** — com a sua voz no headset USB ou somente com o som do jogo, **sem PC, sem placa de captura e sem OBS**.
+
+### Principais Recursos
+
+| Recurso | Detalhes |
+|---|---|
+| **Live Direto Multi-Plataforma (Zero PC)** | Transmissão nativa **RTMP e RTMPS (TLS 1.2)** direto do console para **YouTube**, **Twitch**, **Kick** ou **RTMP/RTMPS Custom** (incluindo OBS/NGINX na rede local). |
+| **Live com Voz OU Somente Jogo** | Funciona perfeitamente **sem microfone** (apenas áudio do jogo) ou mixado com headset USB / P2. |
+| **Microfone USB 24-bit Universal (`usb:hs` MITM)** | Interceptação cirúrgica libera o microfone de **qualquer headset USB UAC1** (dongles sem fio e headsets com fio) mantendo o som do jogo 100% nativo no fone. |
+| **Voz Pro DSP (Qualidade Broadcast)** | Filtro passa-alta **80 Hz** anti-sopro, **Noise Gate** com histerese, **compressor vocal 3.5:1**, **Auto-Ducking** (abaixa o jogo suavemente quando você fala) e limiter. |
+| **Gravador MKV 720p30 Dual-Track Zero-Gap** | Buffer assíncrono de 1 MiB em RAM grava `720p30 H.264 + PCM 48 kHz` sem cortes em `/videos/SwitchStudio/*.mkv` com **Trilha 1 (Jogo+Voz Estéreo)** e **Trilha 2 (Voz Isolada Mono)** + auto-split FAT32 + marcação de Highlights. |
+| **App OLED + Player de Vídeo Integrado** | Interface GPU em 60 FPS (`SDL2` + fonte nativa do Switch), osciloscópio/VU ao vivo, teste de voz de 3s com retorno no fone, suporte a toque + controle e **Player MKV 720p30 integrado** com troca de trilha (`X`) e pulo entre Highlights (`ZL`/`ZR`). |
+| **Idioma Automático (PT-BR / Inglês)** | Detecta automaticamente o idioma do console e permite trocar instantaneamente nas configurações. |
+| **Chave de Live 100% na RAM** | Sua chave de transmissão trafega apenas via IPC local (`ss:live`) em memória RAM, **nunca é salva no cartão SD** e é zerada ao apagar ou reiniciar. |
+
+---
+
+## Instalação (30 Segundos)
+
+1. Baixe o arquivo **`SwitchStudio-v3.2.0.zip`** mais recente na aba [Releases](https://github.com/angekko/SwitchStudio/releases).
+2. Extraia tudo direto na **raiz do cartão microSD**:
+   ```text
+   sdmc:/
+   ├── atmosphere/contents/420000000000c000/
+   │   ├── exefs.nsp
+   │   ├── mitm.lst
+   │   ├── toolbox.json
+   │   └── flags/boot2.flag
+   └── switch/SwitchStudio/
+       └── SwitchStudio.nro
+   ```
+3. **Reinicie o Switch** no Atmosphère CFW.
+4. Abra o **SwitchStudio** pelo Homebrew Menu!
+
+> **Validado em hardware real:** Nintendo Switch OLED — Horizon OS 23.5.0 + Atmosphère CFW.  
+> **Nota:** o SwitchStudio utiliza o pipeline nativo de captura de jogos (`grc:d`). O menu HOME e jogos que bloqueiam o botão Capture do sistema não entregam vídeo ao `grc:d`.
+
+---
+
+## Guia Rápido de Uso
+
+### 1. Como Fazer Live (YouTube, Twitch, Kick e Custom RTMP/RTMPS)
+1. Abra o **SwitchStudio** e aperte **`R`** para ir até a aba **Live**.
+2. Use **`Esq` / `Dir`** (ou toque) para escolher a plataforma:
+   * **YouTube:** servidor `rtmps://a.rtmps.youtube.com:443/live2` já pronto *(dica: deixe Início e Encerramento Automáticos ativados no YouTube Studio para controlar tudo só pelo Switch).*
+   * **Twitch:** servidor Global RTMPS (`rtmps://ingest.global-contribute.live-video.net:443/app`) já pronto.
+   * **Kick:** aperte **`ZL`** (ou toque na caixa de servidor) para informar a URL RTMPS do painel do Kick.
+   * **Custom RTMP:** aperte **`ZL`** para informar qualquer `rtmps://host:porta/app` ou `rtmp://ip:1935/live` (ex.: OBS/NGINX local).
+3. Aperte **`A`** e digite sua **Chave de Transmissão** (fica só na RAM, nunca vai pro SD).
+4. Aperte **`X`** para **Preparar Live** (ou **`Y`** para um **Ensaio de 15 s** que valida conexão, vídeo e AAC sem publicar nada!).
+5. Saia com **`+`**, abra o jogo e **segure `L + R + ↓` por 1,5 segundo** para entrar ao vivo!
+   * **LED azul do botão HOME piscando rápido:** Conectando / aguardando quadro-chave
+   * **LED azul respirando lentamente:** **AO VIVO NO AR!**
+   * Repita **`L + R + ↓` (1,5s)** para encerrar a live.
+
+### 2. Gravação Local MKV & Highlights
+| Atalho dentro do jogo | Ação |
+|---|---|
+| **`L + R + ↑`** *(ou Capture 2x rápido)* | Iniciar / Parar gravação 720p30 Dual-Track MKV |
+| **`L + R + →`** *(ou Capture 1x gravando)* | Marcar Highlight (`*_highlights.txt`) |
+| **`L + R + ↓` (segurar 1,5s)** | Iniciar / Parar Live preparada |
+
+Os vídeos ficam salvos em `sdmc:/videos/SwitchStudio/rec_YYYYMMDD_HHMMSS.mkv` (~48 MB/min com 2 trilhas, ~1,41 GB a cada 30 min) e podem ser assistidos direto na aba **Gravações**!
+
+---
+
+## Arquitetura & Segurança (Anti-Brick)
+
+* **Consumo mínimo (~2,8 MiB de RAM total estática, apenas Core 3):** roda isolado no núcleo de sistema (`Core 3`), preservando 100% dos núcleos 0–2 para o jogo.
+* **Vídeo H.264 sem recodificação + AAC ultrarrápido:** reaproveita byte-a-byte o H.264 em hardware do `grc:d` e codifica o áudio mixado em **AAC-LC 48 kHz 128 kbps** via `vo-aacenc` em `< 1 ms` por bloco (~4,5% de CPU).
+* **Fila de 1 MiB com Áudio Prioritário:** reserva 64 KiB exclusivos para áudio em oscilações de Wi-Fi + tolerância de 45s para telas de loading (`TCP_NODELAY`, buffer TCP de 128 KiB, chunks RTMP de 8 KiB).
+* **Dead-Man's Switch (Proteção contra Bootloop):** grava `boot_pending.flag` ao iniciar e limpa após ~3s de estabilidade; se um boot falhar antes disso, o módulo entra automaticamente em **Modo Seguro** e desativa o `mitm.lst`.
+* **Zero `fatalThrow` / Zero `diagAbort`:** auditado automaticamente no CI a cada build.
+
+---
+
+## Compilando do Código-Fonte
+
+```bash
+docker run --rm -v "$(pwd):/src" -w /src devkitpro/devkita64:latest bash -c "make test && make release"
+```
+
+Os arquivos prontos para o microSD são gerados em `release/sd/`.
+
+---
+
+## Créditos
+
+* **Criado por:** [**angekko**](https://github.com/angekko)
+* **Co-engenharia com IA:** desenvolvido em parceria com **Google Gemini (Antigravity)** na arquitetura de baixo nível, `usb:hs` MITM, DSP vocal, interface GPU OLED e streaming RTMP/RTMPS multi-plataforma.
+* **Base Open-Source:** [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere), [devkitPro / libnx](https://github.com/switchbrew/libnx), [VisualOn AAC (`vo-aacenc`)](https://github.com/mstorsjo/vo-aacenc), [SDL2](https://www.libsdl.org/) e [FFmpeg](https://ffmpeg.org/).
+
+## Licença
+
+Distribuído sob a **GNU General Public License v3.0** — veja [LICENSE](LICENSE).
