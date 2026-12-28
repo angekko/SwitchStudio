@@ -82,6 +82,7 @@
                 "svcReturnFromException": "0x28",
                 "svcGetInfo": "0x29",
                 "svcFlushDataCache": "0x2b",
+                "svcGetResourceLimitLimitValue": "0x30",
                 "svcGetResourceLimitCurrentValue": "0x31",
                 "svcWaitForAddress": "0x34",
                 "svcSignalToAddress": "0x35",
@@ -95,7 +96,8 @@
                 "svcCreateSharedMemory": "0x50",
                 "svcMapTransferMemory": "0x51",
                 "svcUnmapTransferMemory": "0x52",
-                "svcFlushProcessDataCache": "0x5f"
+                "svcFlushProcessDataCache": "0x5f",
+                "svcGetSystemInfo": "0x6f"
             }
         },
         {

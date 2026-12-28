@@ -9,7 +9,7 @@
 **Zero PC · Zero Capture Card · Zero OBS**
 
 [![Build SwitchStudio](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml/badge.svg)](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml)
-![Version](https://img.shields.io/badge/version-v3.2.0%20%2F%20sys--studio%20v1.4.0-00d8ff?style=flat)
+![Version](https://img.shields.io/badge/version-v3.2.1%20%2F%20sys--studio%20v1.4.1-00d8ff?style=flat)
 ![Platform](https://img.shields.io/badge/platform-Nintendo%20Switch%20(Atmosph%C3%A8re)-e60012?style=flat)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green?style=flat)
 
@@ -54,7 +54,7 @@ Record hours of 720p30 gameplay with dual-track audio straight to your microSD c
 
 ## Installation (30 Seconds)
 
-1. Download the latest **`SwitchStudio-v3.2.0.zip`** from the [Releases](https://github.com/angekko/SwitchStudio/releases) page.
+1. Download the latest **`SwitchStudio-v3.2.1.zip`** from the [Releases](https://github.com/angekko/SwitchStudio/releases) page.
 2. Extract the archive straight onto the **root of your microSD card**:
    ```text
    sdmc:/
@@ -98,6 +98,14 @@ Record hours of 720p30 gameplay with dual-track audio straight to your microSD c
 | **`L + R + Down` (hold 1.5s)** | Start / Stop armed Live Stream |
 
 Recordings are saved to `sdmc:/videos/SwitchStudio/rec_YYYYMMDD_HHMMSS.mkv` (~48 MB/min dual-track, ~1.41 GB per 30 min) and can be watched directly inside the **Videos** tab!
+
+---
+
+## Troubleshooting
+
+* **Recording does not start (error LED after about 20 s):** the running title gives no video to the system. This is the case for homebrew, many ports and games that block the Capture button. The **System** tab shows why the last session stopped.
+* **A wireless headset (USB dongle) mic is not found:** if `status.log` shows `REPLUG_HEADSET`, unplug and replug the dongle once; SwitchStudio has already learned where its mic is. Bluetooth headsets are not supported.
+* **Other homebrew closes while the module is on:** create the empty file `sdmc:/config/switchstudio/no_usb_mitm.flag` and reboot. This turns off only the USB mic part; recording and live keep working. Then open an [issue](https://github.com/angekko/SwitchStudio/issues) saying whether it helped, with `sdmc:/config/switchstudio/status.log` and the newest report from `sdmc:/atmosphere/crash_reports/`.
 
 ---
 

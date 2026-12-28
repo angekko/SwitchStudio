@@ -15,6 +15,8 @@ extern "C" {
 #define USB_MIC_NB         8      // 8 batches in flight (64 ms at 8 ms/batch)
 #define USB_MIC_MAX_UPB    8      // up to 8 x 1 ms URBs per batch
 #define USB_MIC_SLOT_SIZE  0x1000 // 4 KB page-aligned DMA slot per batch (32 KB total)
+#define USB_MIC_MAX_CFG    4096   // Largest USB configuration descriptor we read (wireless dongles exceed 512 bytes)
+#define USB_MIC_HAS_HINT   1
 
 typedef void (*UsbMicPcmCallback)(void *ctx, const int16_t *pcm, size_t frames, uint32_t channels);
 
@@ -79,6 +81,14 @@ typedef struct {
     uint32_t resyncs;
     uint32_t failed_in_row;
     uint32_t avail_as_count;
+    uint16_t cfg_total;   // wTotalLength of the last device inspected
+    bool     is_uac2;
+
+    // The mic exists but another process (the console's audio service) owns its interface.
+    bool     hint_valid;
+    uint16_t hint_vid;
+    uint16_t hint_pid;
+    uint8_t  hint_ifnum;
 
     // Streaming schedule state
     uint16_t upb;

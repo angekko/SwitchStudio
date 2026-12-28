@@ -100,8 +100,8 @@ static struct {
     KnownUsbIf  known[MAX_KNOWN_IFS];
     int         nknown;
 
-    // Optional extra user-configured deny entry from config.ini
-    DenyTarget  extra_deny;
+    // Mic location learned from the device's own descriptor (config.ini: usb_mic_learned)
+    u64         learned_mic; // vid<<24 | pid<<8 | ifnum in one atomic word (0 = none), so readers never see a mix
     bool        universal_auto;
 
     alignas(16) u8 ptrbuf[PTRBUF_SIZE];
@@ -123,7 +123,7 @@ static struct {
 } g_m = {
     .port_h = INVALID_HANDLE,
     .query_h = INVALID_HANDLE,
-    .extra_deny = { 0, 0, 0xFF },
+    .learned_mic = 0,
     .universal_auto = true,
 };
 
@@ -234,10 +234,10 @@ static bool should_deny_if_id(s32 id, u16 *vid_out, u16 *pid_out, u8 *if_out) {
                 return true;
             }
         }
-        if (g_m.extra_deny.vid != 0 &&
-            vid == g_m.extra_deny.vid &&
-            (g_m.extra_deny.pid == 0 || pid == g_m.extra_deny.pid) &&
-            ifnum == g_m.extra_deny.ifnum) {
+        u64 learned = __atomic_load_n(&g_m.learned_mic, __ATOMIC_ACQUIRE);
+        if (learned != 0 && vid == (u16)(learned >> 24) && pid == (u16)(learned >> 8)) {
+            // Known device: reserve exactly its mic and never its speaker (skips the ordering guess below).
+            if (ifnum != (u8)learned) return false;
             if (vid_out) *vid_out = vid;
             if (pid_out) *pid_out = pid;
             if (if_out)  *if_out  = ifnum;
@@ -662,9 +662,8 @@ static void mitm_thread_func(void *arg) {
 // Public API
 // ---------------------------------------------------------------------------
 void usbhs_mitm_set_extra_deny(uint16_t vid, uint16_t pid, uint8_t ifnum) {
-    g_m.extra_deny.vid   = vid;
-    g_m.extra_deny.pid   = pid;
-    g_m.extra_deny.ifnum = ifnum;
+    u64 v = vid ? ((u64)vid << 24 | (u64)pid << 8 | ifnum) : 0;
+    __atomic_store_n(&g_m.learned_mic, v, __ATOMIC_RELEASE);
 }
 
 void usbhs_mitm_set_universal(bool enabled) {

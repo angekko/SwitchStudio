@@ -60,9 +60,57 @@ static Result usb_ctrl_xfer(UsbHsClientIfSession *s,
     return rc;
 }
 
-// Parsed UAC1 descriptor info for a target AudioStreaming interface
+// Reads the whole configuration descriptor (header first, to learn its real length). Caller frees it.
+static u8 *read_config_desc(UsbHsClientIfSession *s, u32 *out_len, u16 *out_total) {
+    u8 head[9] = {0};
+    u32 got = 0;
+    u16 want = 512; // If the device rejects the short read, fall back to one fixed-size request
+    if (R_SUCCEEDED(usb_ctrl_xfer(s, 0x80, 0x06, 0x0200, 0x0000, sizeof(head), head, &got)) && got >= 9) {
+        want = (u16)(head[2] | (head[3] << 8));
+        if (want < 9) return NULL;
+    }
+    if (out_total) *out_total = want;
+    if (want > USB_MIC_MAX_CFG) want = USB_MIC_MAX_CFG;
+
+    u8 *cfg = (u8 *)calloc(1, want);
+    if (!cfg) return NULL;
+    got = 0;
+    if (R_FAILED(usb_ctrl_xfer(s, 0x80, 0x06, 0x0200, 0x0000, want, cfg, &got)) || got < 9) {
+        free(cfg);
+        return NULL;
+    }
+    u32 total = (u32)(cfg[2] | (cfg[3] << 8));
+    if (out_total) *out_total = (u16)total; // Real length, also when the header read above was rejected
+    *out_len = (total < got) ? total : got;
+    return cfg;
+}
+
+// Finds the AudioStreaming interface that really carries a microphone: an alternate setting with an
+// isochronous IN endpoint and no isochronous OUT one (a speaker's sync/feedback endpoint is also IN!).
+// Returns 0xFF if the device has none.
+static u8 find_mic_interface(const u8 *cfg, u32 len) {
+    u8 ifnum = 0xFF;
+    bool is_as = false, has_in = false, has_out = false;
+    for (u32 pos = 0; pos + 2 <= len; pos += cfg[pos]) {
+        u8 blen = cfg[pos], btype = cfg[pos + 1];
+        if (blen < 2 || pos + blen > len) break;
+        if (btype == 0x04 && blen >= 9) {
+            if (is_as && has_in && !has_out) return ifnum;
+            ifnum  = cfg[pos + 2];
+            is_as  = (cfg[pos + 5] == 0x01 && cfg[pos + 6] == 0x02);
+            has_in = has_out = false;
+        } else if (btype == 0x05 && blen >= 7 && (cfg[pos + 3] & 0x03) == 0x01) {
+            if (!(cfg[pos + 2] & USB_ENDPOINT_IN))   has_out = true;
+            else if ((cfg[pos + 3] & 0x30) != 0x10)  has_in  = true; // 0x10 = explicit feedback endpoint
+        }
+    }
+    return (is_as && has_in && !has_out) ? ifnum : 0xFF;
+}
+
+// Parsed USB Audio descriptor info for a target AudioStreaming interface
 typedef struct {
     bool     found_as_in;
+    bool     is_uac2;
     uint8_t  alt_setting;
     uint8_t  ep_addr;
     uint16_t max_pkt;
@@ -76,7 +124,7 @@ typedef struct {
     uint8_t  fu_id;
 } UacParsedInfo;
 
-static void parse_uac1_config_desc(const u8 *cfg, u32 total_len, u8 target_ifnum, UacParsedInfo *out) {
+static void parse_audio_config_desc(const u8 *cfg, u32 total_len, u8 target_ifnum, UacParsedInfo *out) {
     memset(out, 0, sizeof(*out));
 
     // Pass 1: Scan AudioControl (01/01) for Microphone Input Terminal -> Feature Unit chain
@@ -127,6 +175,7 @@ static void parse_uac1_config_desc(const u8 *cfg, u32 total_len, u8 target_ifnum
     uint32_t cand_rate = 0;
     uint8_t  cand_ep = 0;
     uint16_t cand_mps = 0;
+    bool     uac2 = false;
 
     cur_if = 0xFF; cur_alt = 0; cur_cls = 0; cur_sub = 0;
     pos = 0;
@@ -154,12 +203,19 @@ static void parse_uac1_config_desc(const u8 *cfg, u32 total_len, u8 target_ifnum
             cur_alt = cfg[pos + 3];
             cur_cls = cfg[pos + 5];
             cur_sub = cfg[pos + 6];
+            uac2 = (cfg[pos + 7] == 0x20); // bInterfaceProtocol IP_VERSION_02_00
+            if (cur_if == target_ifnum) out->is_uac2 = uac2;
             cand_valid = (cur_if == target_ifnum && cur_cls == 0x01 && cur_sub == 0x02 && cur_alt > 0);
             cand_alt = cur_alt;
             cand_ch = 0; cand_subframe = 0; cand_bits = 0; cand_rate = 0;
             cand_ep = 0; cand_mps = 0;
         } else if (cand_valid) {
-            if (btype == 0x24 && blen >= 11 && cfg[pos + 2] == 0x02 && cfg[pos + 3] == 0x01) {
+            if (uac2 && btype == 0x24 && blen >= 16 && cfg[pos + 2] == 0x01) {
+                cand_ch = cfg[pos + 10];       // UAC2 AS_GENERAL carries the channel count
+            } else if (uac2 && btype == 0x24 && blen >= 6 && cfg[pos + 2] == 0x02 && cfg[pos + 3] == 0x01) {
+                cand_subframe = cfg[pos + 4];  // UAC2 FORMAT_TYPE_I: subslot size + resolution only.
+                cand_bits     = cfg[pos + 5];  // The rate lives in a clock entity; 48 kHz is assumed below.
+            } else if (!uac2 && btype == 0x24 && blen >= 11 && cfg[pos + 2] == 0x02 && cfg[pos + 3] == 0x01) {
                 // CS_INTERFACE FORMAT_TYPE (Type I PCM)
                 cand_ch       = cfg[pos + 4];
                 cand_subframe = cfg[pos + 5];
@@ -184,7 +240,10 @@ static void parse_uac1_config_desc(const u8 *cfg, u32 total_len, u8 target_ifnum
                 u8  ep_addr = cfg[pos + 2];
                 u8  ep_attr = cfg[pos + 3];
                 u16 ep_mps  = (u16)(cfg[pos + 4] | (cfg[pos + 5] << 8));
-                if ((ep_addr & USB_ENDPOINT_IN) && ((ep_attr & USB_TRANSFER_TYPE_MASK) == USB_TRANSFER_TYPE_ISOCHRONOUS)) {
+                bool isoc = (ep_attr & USB_TRANSFER_TYPE_MASK) == USB_TRANSFER_TYPE_ISOCHRONOUS;
+                if (isoc && !(ep_addr & USB_ENDPOINT_IN)) {
+                    cand_valid = false; // Speaker setting: its IN endpoint is only clock feedback, not a mic
+                } else if (isoc && (ep_attr & 0x30) != 0x10) {
                     cand_ep  = ep_addr;
                     cand_mps = ep_mps;
                 }
@@ -487,23 +546,26 @@ bool usb_mic_open(UsbMic *u) {
         u->if_open = true;
 
         memset(&parsed, 0, sizeof(parsed));
-        u8 cfg_raw[512];
-        memset(cfg_raw, 0, sizeof(cfg_raw));
-        u32 cfg_got = 0;
-        if (R_SUCCEEDED(usb_ctrl_xfer(&u->ifs, 0x80, 0x06, 0x0200, 0x0000, sizeof(cfg_raw), cfg_raw, &cfg_got)) &&
-            cfg_got >= 9) {
-            u16 wtot = (u16)(cfg_raw[2] | (cfg_raw[3] << 8));
-            if (wtot > cfg_got) wtot = (u16)cfg_got;
-            parse_uac1_config_desc(cfg_raw, wtot, cand_ifnum, &parsed);
+        u8  mic_if  = 0xFF;
+        u32 cfg_len = 0;
+        u8 *cfg = read_config_desc(&u->ifs, &cfg_len, &u->cfg_total);
+        bool cfg_complete = cfg && cfg_len >= u->cfg_total;
+        if (cfg) {
+            parse_audio_config_desc(cfg, cfg_len, cand_ifnum, &parsed);
+            mic_if = find_mic_interface(cfg, cfg_len);
+            free(cfg);
         }
 
         u8 chosen_alt = parsed.found_as_in ? parsed.alt_setting : 1;
-        rc = usbHsIfSetInterface(&u->ifs, NULL, chosen_alt);
-        u->set_alt_rc = rc;
-        if (R_SUCCEEDED(rc)) {
+        // With the full descriptor in hand there is no need to guess: no mic described here = not a mic.
+        bool worth_trying = parsed.found_as_in || !cfg_complete;
+        rc = worth_trying ? usbHsIfSetInterface(&u->ifs, NULL, chosen_alt) : 0;
+        if (worth_trying) u->set_alt_rc = rc;
+        if (worth_trying && R_SUCCEEDED(rc)) {
             for (int e = 0; e < 15; e++) {
                 struct usb_endpoint_descriptor *cand = &u->ifs.inf.inf.input_endpoint_descs[e];
                 if (cand->bLength > 0 &&
+                    (!parsed.found_as_in || cand->bEndpointAddress == parsed.ep_addr) &&
                     (cand->bEndpointAddress & USB_ENDPOINT_IN) &&
                     (cand->bmAttributes & USB_TRANSFER_TYPE_MASK) == USB_TRANSFER_TYPE_ISOCHRONOUS) {
                     epd = cand;
@@ -517,6 +579,8 @@ bool usb_mic_open(UsbMic *u) {
             u->pid         = dd.idProduct;
             u->ifnum       = cand_ifnum;
             u->alt_setting = chosen_alt;
+            u->is_uac2     = parsed.is_uac2;
+            u->hint_valid  = false;
             // Find matching AudioControl (01/01) on same device (for Feature Unit unmute)
             for (s32 j = 0; j < total; j++) {
                 if (avail[j].inf.interface_desc.bInterfaceClass == 0x01 &&
@@ -528,6 +592,25 @@ bool usb_mic_open(UsbMic *u) {
                 }
             }
             break;
+        }
+
+        // This is the speaker, but its device does have a mic elsewhere: if that interface is not free,
+        // the console's audio service took it. Remember it so the usb:hs MITM can reserve the right one.
+        if (mic_if != 0xFF && mic_if != cand_ifnum) {
+            bool mic_is_free = false;
+            for (s32 j = 0; j < total; j++) {
+                if (avail[j].busID == as_it->busID && avail[j].deviceID == as_it->deviceID &&
+                    avail[j].inf.interface_desc.bInterfaceNumber == mic_if) {
+                    mic_is_free = true;
+                    break;
+                }
+            }
+            if (!mic_is_free) {
+                u->hint_valid = true;
+                u->hint_vid   = dd.idVendor;
+                u->hint_pid   = dd.idProduct;
+                u->hint_ifnum = mic_if;
+            }
         }
 
         // Not an Isoch IN mic (probably an OUT speaker interface) -> restore alt=0 and release cleanly!
@@ -575,8 +658,10 @@ bool usb_mic_open(UsbMic *u) {
         (u8)((u->sample_rate >> 8) & 0xFF),
         (u8)((u->sample_rate >> 16) & 0xFF)
     };
-    u->set_rate_rc = usb_ctrl_xfer(&u->ifs, 0x22, UAC_SET_CUR, (u16)(UAC_EP_SAMFREQ_CTL << 8),
-                                   u->ep_addr, 3, rate3, NULL);
+    if (!u->is_uac2) { // UAC2 has no endpoint rate control
+        u->set_rate_rc = usb_ctrl_xfer(&u->ifs, 0x22, UAC_SET_CUR, (u16)(UAC_EP_SAMFREQ_CTL << 8),
+                                       u->ep_addr, 3, rate3, NULL);
+    }
 
     // Open Isochronous IN endpoint: maxUrbCount=16, maxXferSize=wMaxPacketSize (proven on HOS 22.1+)
     rc = usbHsIfOpenUsbEp(&u->ifs, &u->ep, 16, u->epd.wMaxPacketSize, &u->epd);

@@ -1,3 +1,5 @@
+#include <dirent.h>
+#include <errno.h>
 #include <stdalign.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -18,16 +20,20 @@
 #include "studio_config.h"
 #include "usbhs_mitm.h"
 
-#define STUDIO_VERSION "1.4.0"
+#define STUDIO_VERSION "1.4.1"
 #define STUDIO_BOOT_GUARD_PATH "sdmc:/config/switchstudio/boot_pending.flag"
+#define STUDIO_NO_MITM_PATH "sdmc:/config/switchstudio/no_usb_mitm.flag" // Create this empty file to rule out the USB MITM
 #define STUDIO_FAT32_SPLIT_BYTES (3900000000ULL) // ~3.63 GB safe auto-split below 4 GB FAT32 cap
 #define DISK_RING_SIZE (1024 * 1024)             // 1 MB async write / live ring (~1.3s stall immunity!)
+#define DISK_STALL_LIMIT_MS 5000ULL              // Extra wait when the ring is full (cheap cards pause for seconds)
+#define REC_FIRST_FRAME_TIMEOUT_MS 20000ULL      // Same limit the live path uses while waiting for the game
 
 // ---------------------------------------------------------------------------
 // libnx Sysmodule Bootstrap (Ultra-safe, zero abort/fatalThrow, ~2.8 MB total)
 // ---------------------------------------------------------------------------
 u32 __nx_applet_type = AppletType_None;
-u32 __nx_fs_num_sessions = 2;
+u32 __nx_fsdev_direntry_cache_size = 1; // Default (32) would take 25 KB of our small heap per opendir
+u32 __nx_fs_num_sessions = 1; // fs.mitm sessions are shared by every module and homebrew: keep only what we need
 
 #define INNER_HEAP_SIZE 0xD0000 // Includes 338 KiB BSD transfer memory (128 KiB TCP TX) + live worker + USB mic DMA
 size_t nx_inner_heap_size = INNER_HEAP_SIZE;
@@ -43,7 +49,6 @@ void __libnx_initheap(void) {
 }
 
 static bool g_fs_ok   = false;
-static bool g_time_ok = false;
 static bool g_hid_ok  = false;
 static bool g_hidsys_ok = false;
 
@@ -64,15 +69,12 @@ void __appInit(void) {
         if (R_SUCCEEDED(fsdevMountSdmc())) g_fs_ok = true;
     }
 
-    if (R_SUCCEEDED(timeInitialize())) {
-        g_time_ok = true;
-    }
+    // time:u is opened only while naming a file (see generate_output_path), not held for the whole boot.
 }
 
 void __appExit(void) {
     if (g_hidsys_ok) hidsysExit();
     if (g_hid_ok)    hidExit();
-    if (g_time_ok)   timeExit();
     if (g_fs_ok) {
         fsdevUnmountAll();
         fsExit();
@@ -106,6 +108,7 @@ static size_t           g_disk_rd = 0;
 static size_t           g_disk_wr = 0;
 static bool             g_disk_writing = false;
 static volatile bool    g_disk_err = false;
+static volatile bool    g_disk_too_slow = false;
 static volatile size_t  g_disk_peak_fill = 0;
 static volatile uint32_t g_disk_flushes = 0;
 
@@ -139,6 +142,9 @@ static volatile bool     g_want_record = false;
 static volatile bool     g_mic_active = false;
 static volatile bool     g_mic_session_busy = false;
 static volatile bool     g_request_auto_stop = false;
+static char              g_auto_stop_why[64] = {0}; // Written under g_mkv_mutex before g_request_auto_stop is raised
+static uint64_t          g_wait_start_ms = 0;
+static volatile uint32_t g_wait_frames = 0;         // Video units seen while waiting for the first keyframe
 static volatile int      g_rec_state = REC_IDLE;
 
 static volatile uint64_t g_base_ts_us = 0;
@@ -173,6 +179,7 @@ static Result   g_grcd_open_rc = 0;
 static Result   g_npad_init_rc = 0;
 static Result   g_hidsys_input_rc = 0;
 static uint32_t g_boot_seq_counter = 1;
+static bool     g_mitm_disabled = false;
 
 static uint64_t get_foreground_aruid(void) {
     u64 app_pid = 0;
@@ -245,17 +252,22 @@ static void generate_output_path(char *out, size_t cap) {
     mkdir(STUDIO_DIR_OUTPUT, 0777);
 
     u64 posix_ts = 0;
-    if (g_time_ok && R_SUCCEEDED(timeGetCurrentTime(TimeType_LocalSystemClock, &posix_ts)) && posix_ts > 1600000000ULL) {
-        TimeCalendarTime cal;
-        if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(posix_ts, &cal, NULL))) {
-            snprintf(out, cap, "%s/rec_%04u%02u%02u_%02u%02u%02u.mkv",
-                     STUDIO_DIR_OUTPUT,
-                     (unsigned)cal.year, (unsigned)cal.month, (unsigned)cal.day,
-                     (unsigned)cal.hour, (unsigned)cal.minute, (unsigned)cal.second);
-            // Avoid clobbering if two recordings start in the same second
-            struct stat st;
-            if (stat(out, &st) != 0) return;
-        }
+    TimeCalendarTime cal;
+    bool have_date = false;
+    if (R_SUCCEEDED(timeInitialize())) {
+        have_date = R_SUCCEEDED(timeGetCurrentTime(TimeType_LocalSystemClock, &posix_ts)) &&
+                    posix_ts > 1600000000ULL &&
+                    R_SUCCEEDED(timeToCalendarTimeWithMyRule(posix_ts, &cal, NULL));
+        timeExit();
+    }
+    if (have_date) {
+        snprintf(out, cap, "%s/rec_%04u%02u%02u_%02u%02u%02u.mkv",
+                 STUDIO_DIR_OUTPUT,
+                 (unsigned)cal.year, (unsigned)cal.month, (unsigned)cal.day,
+                 (unsigned)cal.hour, (unsigned)cal.minute, (unsigned)cal.second);
+        // Avoid clobbering if two recordings start in the same second
+        struct stat st;
+        if (stat(out, &st) != 0) return;
     }
 
     // Fallback sequential naming (always unique)
@@ -279,6 +291,67 @@ static const char *state_name(int s) {
     }
 }
 
+// Console-wide facts that explain conflicts with other modules (read-only, no service kept open).
+static uint32_t g_ams_version = 0; // 0xMMmmpp, read once
+static char     g_boot_modules[640] = {0};
+
+static void collect_boot_diag(void) {
+    if (R_SUCCEEDED(splInitialize())) {
+        u64 v = 0;
+        if (R_SUCCEEDED(splGetConfig((SplConfigItem)65000, &v))) g_ams_version = (uint32_t)(v >> 40);
+        splExit();
+    }
+    if (!g_fs_ok) return;
+    DIR *d = opendir("sdmc:/atmosphere/contents");
+    if (!d) return;
+    size_t used = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && used + 18 < sizeof(g_boot_modules)) {
+        if (strlen(e->d_name) != 16) continue;
+        char flag[80];
+        struct stat st;
+        snprintf(flag, sizeof(flag), "sdmc:/atmosphere/contents/%.16s/flags/boot2.flag", e->d_name);
+        if (stat(flag, &st) == 0) {
+            used += (size_t)snprintf(g_boot_modules + used, sizeof(g_boot_modules) - used, "%.16s ", e->d_name);
+        }
+    }
+    closedir(d);
+}
+
+static void write_system_diag(FILE *f) {
+    fprintf(f, "ams_ver=%u.%u.%u usb_mitm_flag_off=%d\n",
+            (unsigned)(g_ams_version >> 16) & 0xFF, (unsigned)(g_ams_version >> 8) & 0xFF,
+            (unsigned)g_ams_version & 0xFF, g_mitm_disabled ? 1 : 0);
+    if (hosversionAtLeast(5, 0, 0)) {
+        static const char *const pool[3] = { "app", "applet", "system" };
+        fprintf(f, "mem_free_kb:");
+        for (unsigned i = 0; i < 3; i++) {
+            u64 total = 0, used = 0;
+            if (R_SUCCEEDED(svcGetSystemInfo(&total, SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE, i)) &&
+                R_SUCCEEDED(svcGetSystemInfo(&used, SystemInfoType_UsedPhysicalMemorySize, INVALID_HANDLE, i))) {
+                fprintf(f, " %s=%llu/%llu", pool[i], (unsigned long long)((total - used) / 1024),
+                        (unsigned long long)(total / 1024));
+            }
+        }
+        fprintf(f, "\n");
+    }
+    u64 lim_h = 0;
+    if (R_SUCCEEDED(svcGetInfo(&lim_h, InfoType_ResourceLimit, INVALID_HANDLE, 0)) && lim_h != 0) {
+        static const char *const what[5] = { "mem", "threads", "events", "tmem", "sessions" };
+        fprintf(f, "system_limits:");
+        for (unsigned i = 0; i < 5; i++) {
+            s64 cur = 0, max = 0;
+            if (R_SUCCEEDED(svcGetResourceLimitCurrentValue(&cur, (Handle)lim_h, (LimitableResource)i)) &&
+                R_SUCCEEDED(svcGetResourceLimitLimitValue(&max, (Handle)lim_h, (LimitableResource)i))) {
+                fprintf(f, " %s=%lld/%lld", what[i], (long long)cur, (long long)max);
+            }
+        }
+        fprintf(f, "\n");
+        svcCloseHandle((Handle)lim_h);
+    }
+    if (g_boot_modules[0]) fprintf(f, "boot_modules=%s\n", g_boot_modules);
+}
+
 static void write_status_log(void) {
     if (!g_fs_ok) return;
     mkdir("sdmc:/config", 0777);
@@ -298,8 +371,9 @@ static void write_status_log(void) {
     fprintf(f, "uptime_s=%llu\n", (unsigned long long)uptime_s);
     fprintf(f, "state=%s\n", g_live ? "LIVE_SESSION" : state_name(g_rec_state));
     yt_stats(f);
-    fprintf(f, "services: fs=%d time=%d hid=%d hidsys=%d npad_rc=0x%X hidsys_in_rc=0x%X grcd_rc=0x%X\n",
-            g_fs_ok ? 1 : 0, g_time_ok ? 1 : 0,
+    write_system_diag(f);
+    fprintf(f, "services: fs=%d hid=%d hidsys=%d npad_rc=0x%X hidsys_in_rc=0x%X grcd_rc=0x%X\n",
+            g_fs_ok ? 1 : 0,
             g_hid_ok ? 1 : 0, g_hidsys_ok ? 1 : 0,
             (unsigned)g_npad_init_rc, (unsigned)g_hidsys_input_rc, (unsigned)g_grcd_open_rc);
     {
@@ -355,8 +429,32 @@ static void write_status_log(void) {
 // ---------------------------------------------------------------------------
 // Recording Lifecycle
 // ---------------------------------------------------------------------------
+// Asks the main loop to stop, keeping the FIRST real cause. Call with g_mkv_mutex held.
+static void request_auto_stop(const char *why) {
+    if (g_request_auto_stop) return;
+    snprintf(g_auto_stop_why, sizeof(g_auto_stop_why), "%s", why);
+    __atomic_store_n(&g_request_auto_stop, true, __ATOMIC_RELEASE);
+}
+
+static const char *disk_fail_reason(void) {
+    return g_disk_err ? "sd_write_error" : g_disk_too_slow ? "sd_too_slow" : "mkv_write_error";
+}
+
+static void request_auto_stop_create_failed(int err) {
+    char why[64];
+    snprintf(why, sizeof(why), "file_create_fail_0x%X_errno%d", (unsigned)fsdevGetLastResult(), err);
+    request_auto_stop(why);
+}
+
 static void start_recording(const char *trigger_src) {
-    if (g_want_record || yt_busy() || !g_capture_ok) return;
+    if (g_want_record) return;
+    if (yt_busy() || !g_capture_ok) {
+        // Never refuse silently: without this the button looks dead.
+        if (g_capture_ok) snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "live_still_closing");
+        if (g_hidsys_ok) studio_led_set(STUDIO_LED_ERROR, g_cfg.led_indicator);
+        write_status_log();
+        return;
+    }
     bool live = strcmp(trigger_src,"youtube")==0;
 
     // Wait briefly if previous mic session is still closing
@@ -417,6 +515,9 @@ static void start_recording(const char *trigger_src) {
     g_pts_offset_ms      = 0;
     g_last_raw_vts_us   = 0;
     g_request_auto_stop = false;
+    g_auto_stop_why[0]  = '\0';
+    g_wait_frames       = 0;
+    g_wait_start_ms     = now_ms();
     g_cur_file[0]       = '\0';
     __atomic_store_n(&g_last_activity_ms, now_ms(), __ATOMIC_RELEASE);
 
@@ -539,6 +640,7 @@ static void disk_queue_attach(FILE *fp) {
     g_disk_wr      = 0;
     g_disk_writing = false;
     g_disk_err     = false;
+    g_disk_too_slow = false;
     mutexUnlock(&g_disk_mutex);
 }
 
@@ -547,11 +649,11 @@ static bool disk_queue_write(void *ctx, const void *data, size_t len) {
     if (!data || len == 0) return true;
     const uint8_t *src = (const uint8_t *)data;
     size_t rem = len;
-    int retries = 0;
+    uint64_t full_since_ms = 0;
 
     while (rem > 0) {
         mutexLock(&g_disk_mutex);
-        if (g_disk_err || !g_disk_fp) {
+        if (g_disk_err || g_disk_too_slow || !g_disk_fp) {
             mutexUnlock(&g_disk_mutex);
             return false;
         }
@@ -562,10 +664,16 @@ static bool disk_queue_write(void *ctx, const void *data, size_t len) {
         if (free_sp == 0) {
             mutexUnlock(&g_disk_mutex);
             eventFire(&g_disk_wake);
-            if (++retries > 400) return false; // > 800 ms SD freeze safety abort
+            uint64_t t = now_ms();
+            if (full_since_ms == 0) full_since_ms = t;
+            if (t - full_since_ms > DISK_STALL_LIMIT_MS) {
+                g_disk_too_slow = true; // Stop accepting data, but let the disk thread save what is queued
+                return false;
+            }
             svcSleepThread(2000000ULL);
             continue;
         }
+        full_since_ms = 0;
 
         size_t chunk = (rem < free_sp) ? rem : free_sp;
         size_t first = DISK_RING_SIZE - g_disk_wr;
@@ -602,8 +710,15 @@ static void disk_queue_flush_sync(void *ctx) {
         eventFire(&g_disk_wake);
         svcSleepThread(2000000ULL);
     }
+    // Timed out: hand out no new chunks, then wait for the write already in flight.
+    // Closing the FILE while the disk thread still uses it would corrupt memory.
     mutexLock(&g_disk_mutex);
     g_disk_fp = NULL;
+    while (g_disk_writing) {
+        mutexUnlock(&g_disk_mutex);
+        svcSleepThread(2000000ULL);
+        mutexLock(&g_disk_mutex);
+    }
     mutexUnlock(&g_disk_mutex);
 }
 
@@ -648,6 +763,27 @@ static void disk_thread_func(void *arg) {
     }
 }
 
+// Tells the usb:hs MITM which headset mic to keep away from the console's audio service.
+static void apply_usb_mic_rules(void) {
+    usbhs_mitm_set_universal(g_cfg.usb_mic_universal);
+    usbhs_mitm_set_extra_deny(g_cfg.usb_mic_universal ? g_cfg.usb_mic_vid : 0, g_cfg.usb_mic_pid, g_cfg.usb_mic_if);
+}
+
+// Main thread: stores where the mic thread found the headset mic. Takes effect at the next replug.
+static u64 g_mic_hint = 0; // vid<<24 | pid<<8 | ifnum, 0 = nothing new
+static void learn_usb_mic(void) {
+    u64 hint = __atomic_exchange_n(&g_mic_hint, 0, __ATOMIC_ACQ_REL);
+    if (!hint || !g_cfg.usb_mic_universal) return;
+    u16 vid = (u16)(hint >> 24), pid = (u16)(hint >> 8);
+    u8  ifn = (u8)hint;
+    if (g_cfg.usb_mic_vid == vid && g_cfg.usb_mic_pid == pid && g_cfg.usb_mic_if == ifn) return;
+    g_cfg.usb_mic_vid = vid;
+    g_cfg.usb_mic_pid = pid;
+    g_cfg.usb_mic_if  = ifn;
+    apply_usb_mic_rules();
+    studio_config_save(&g_cfg);
+}
+
 // ---------------------------------------------------------------------------
 // Worker Thread 1: Mic Capture (24-bit USB Isoch IN or audin:u fallback)
 // Opens dynamically ONLY while recording (never blocks games or boot!)
@@ -670,7 +806,13 @@ static void mic_thread_func(void *arg) {
 
         __atomic_store_n(&g_mic_session_busy, true, __ATOMIC_RELEASE);
         uint64_t fg_aruid = get_foreground_aruid();
-        if (mic_open(&g_mic, g_mic_raw_pool, fg_aruid) && mic_start(&g_mic)) {
+        bool mic_ready = mic_open(&g_mic, g_mic_raw_pool, fg_aruid) && mic_start(&g_mic);
+        if (g_mic.usb.hint_valid) { // g_cfg belongs to the main thread: hand it over (see learn_usb_mic)
+            u64 hint = (u64)g_mic.usb.hint_vid << 24 | (u64)g_mic.usb.hint_pid << 8 | g_mic.usb.hint_ifnum;
+            __atomic_store_n(&g_mic_hint, hint, __ATOMIC_RELEASE);
+        }
+        if (mic_ready) {
+            bool mic_failed = false;
             if (g_mic.using_usb_mic) {
                 snprintf(g_last_mic_info, sizeof(g_last_mic_info),
                          "OK USB %04X:%04X if#%u EP=0x%02X %uHz %uch %ubit fu=%u(mute=%d)",
@@ -700,6 +842,7 @@ static void mic_thread_func(void *arg) {
                              g_mic.using_usb_mic ? "USB" : "AUDIN",
                              (unsigned)g_mic.last_rc, (unsigned)g_mic.buffers_captured,
                              (unsigned)g_mic.capture_errors);
+                    mic_failed = true;
                     break;
                 }
                 int32_t v = g_mic.peak_vu;
@@ -707,7 +850,9 @@ static void mic_thread_func(void *arg) {
             }
 
             __atomic_store_n(&g_mic_active, false, __ATOMIC_RELEASE);
-            if (g_mic.using_usb_mic) {
+            if (mic_failed) {
+                // Keep the real error above instead of replacing it with "OK"
+            } else if (g_mic.using_usb_mic) {
                 snprintf(g_last_mic_info, sizeof(g_last_mic_info),
                          "OK USB %04X:%04X %ubit %uHz batches=%u urbs=%u err=%u peak=%d s24=%d hw=%d->%d",
                          (unsigned)g_mic.usb.vid, (unsigned)g_mic.usb.pid,
@@ -729,10 +874,12 @@ static void mic_thread_func(void *arg) {
             __atomic_store_n(&g_mic_session_busy, false, __ATOMIC_RELEASE);
         } else {
             snprintf(g_last_mic_info, sizeof(g_last_mic_info),
-                     "NO_MIC audin=0x%X usb_q=0x%X usb_as=%u usb_ep=0x%X listed=%u",
+                     "%s audin=0x%X usb_q=0x%X usb_as=%u usb_ep=0x%X listed=%u acq=0x%X alt=0x%X cfg=%u",
+                     g_mic.usb.hint_valid ? "REPLUG_HEADSET" : "NO_MIC",
                      (unsigned)g_mic.last_rc, (unsigned)g_mic.usb.query_rc,
                      (unsigned)g_mic.usb.avail_as_count, (unsigned)g_mic.usb.open_ep_rc,
-                     (unsigned)g_mic.listed_count);
+                     (unsigned)g_mic.listed_count, (unsigned)g_mic.usb.acquire_rc,
+                     (unsigned)g_mic.usb.set_alt_rc, (unsigned)g_mic.usb.cfg_total);
             mic_close(&g_mic);
             __atomic_store_n(&g_mic_session_busy, false, __ATOMIC_RELEASE);
             // Wait until this recording finishes before trying again on next recording
@@ -796,6 +943,7 @@ static void video_thread_func(void *arg) {
 
         bool is_idr = (nal_type == 5);
         int st = __atomic_load_n(&g_rec_state, __ATOMIC_ACQUIRE);
+        if (st == REC_WAITING_IDR) __atomic_add_fetch(&g_wait_frames, 1, __ATOMIC_RELAXED);
 
         if (g_live) {
             // A live session never opens an MKV or depends on free SD space.
@@ -836,6 +984,7 @@ static void video_thread_func(void *arg) {
                 const uint8_t *sps = (g_dyn_sps_len >= 4) ? g_dyn_sps : NULL;
                 const uint8_t *pps = (g_dyn_pps_len >= 2) ? g_dyn_pps : NULL;
 
+                errno = 0;
                 if (mkv_open(&g_mkv, g_cur_file, g_mkv_io_buf, sizeof(g_mkv_io_buf),
                              g_rec_cfg.dual_audio_track,
                              sps, g_dyn_sps_len, pps, g_dyn_pps_len, 1280, 720)) {
@@ -850,11 +999,13 @@ static void video_thread_func(void *arg) {
                     g_audio_anchored       = false;
                     g_audio_anchor_ms      = 0;
                     g_audio_written_frames = 0;
-                    mkv_write_video_nal(&g_mkv, g_video_buf, sz, 0, true);
+                    if (!mkv_write_video_nal(&g_mkv, g_video_buf, sz, 0, true)) {
+                        request_auto_stop(disk_fail_reason());
+                    }
                     __atomic_store_n(&g_rec_state, REC_RECORDING, __ATOMIC_RELEASE);
                     opened_now = true;
                 } else {
-                    g_request_auto_stop = true;
+                    request_auto_stop_create_failed(errno);
                 }
             }
             mutexUnlock(&g_mkv_mutex);
@@ -883,6 +1034,7 @@ static void video_thread_func(void *arg) {
                     generate_output_path(g_cur_file, sizeof(g_cur_file));
                     const uint8_t *sps = (g_dyn_sps_len >= 4) ? g_dyn_sps : NULL;
                     const uint8_t *pps = (g_dyn_pps_len >= 2) ? g_dyn_pps : NULL;
+                    errno = 0;
                     if (mkv_open(&g_mkv, g_cur_file, g_mkv_io_buf, sizeof(g_mkv_io_buf),
                                  g_rec_cfg.dual_audio_track,
                                  sps, g_dyn_sps_len, pps, g_dyn_pps_len, 1280, 720)) {
@@ -895,13 +1047,13 @@ static void video_thread_func(void *arg) {
                         g_audio_written_frames = 0;
                         g_session_highlights   = 0;
                     } else {
-                        g_request_auto_stop = true;
+                        request_auto_stop_create_failed(errno);
                     }
                 }
                 if (g_mkv.is_open) {
                     uint64_t pts_ms = g_pts_offset_ms + (ts_us - g_base_ts_us) / 1000ULL;
                     if (!mkv_write_video_nal(&g_mkv, g_video_buf, sz, pts_ms, is_idr)) {
-                        g_request_auto_stop = true;
+                        request_auto_stop(disk_fail_reason());
                     }
                 }
             }
@@ -943,10 +1095,10 @@ static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts
         yt_audio(g_mix_out_stereo,chunk,pts_ms);
     } else if (g_mkv.is_open && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
         if (!mkv_write_audio_mix(&g_mkv, g_mix_out_stereo, chunk * 2 * sizeof(int16_t), pts_ms)) {
-            g_request_auto_stop = true;
+            request_auto_stop(disk_fail_reason());
         } else if (g_rec_cfg.dual_audio_track) {
             if (!mkv_write_audio_mic(&g_mkv, g_mic_iso_mono, chunk * sizeof(int16_t), pts_ms)) {
-                g_request_auto_stop = true;
+                request_auto_stop(disk_fail_reason());
             }
         }
     }
@@ -1070,7 +1222,7 @@ static void check_command_file(void) {
             else start_recording("cmd_toggle");
         } else if (strncmp(cmd, "RELOAD", 6) == 0) {
             studio_config_load(&g_cfg);
-            usbhs_mitm_set_universal(g_cfg.usb_mic_universal);
+            apply_usb_mic_rules();
             yt_set_default_target((unsigned)g_cfg.live_platform, g_cfg.live_custom_url);
             write_status_log();
         }
@@ -1122,7 +1274,12 @@ int main(int argc, char **argv) {
     //    Intercepts ONLY audio (0100000000000014) to reserve 24-bit USB mics
     //    (e.g. Razer BlackShark V3 X if#3) while keeping Speaker (if#2) native!
     // -----------------------------------------------------------------------
-    usbhs_mitm_start();
+    bool cfg_loaded = studio_config_load(&g_cfg); // Before the MITM answers audio, so the user's choice counts at boot
+    apply_usb_mic_rules();
+    struct stat no_mitm_st;
+    g_mitm_disabled = g_fs_ok && stat(STUDIO_NO_MITM_PATH, &no_mitm_st) == 0;
+    if (g_mitm_disabled) usbhs_mitm_clear_future_only();
+    else                 usbhs_mitm_start();
 
     // 3. Wait 3 seconds after MITM is live so AM / HID / Audio finish booting
     svcSleepThread(3000000000ULL);
@@ -1134,10 +1291,7 @@ int main(int argc, char **argv) {
     studio_grcd_init(&g_grcd);
 
     // Load or create default config.ini
-    if (!studio_config_load(&g_cfg)) {
-        studio_config_save(&g_cfg);
-    }
-    usbhs_mitm_set_universal(g_cfg.usb_mic_universal);
+    if (!cfg_loaded) studio_config_save(&g_cfg);
     yt_set_default_target((unsigned)g_cfg.live_platform, g_cfg.live_custom_url);
 
     // Retry HID and HIDSYS init cleanly (up to 10 seconds)
@@ -1210,9 +1364,11 @@ int main(int argc, char **argv) {
             boot_guard_cleared = true;
             if (g_fs_ok) remove(STUDIO_BOOT_GUARD_PATH);
             yt_setup(g_disk_ring);
+            collect_boot_diag();
             write_status_log();
         }
         if (boot_guard_cleared) yt_control(g_want_record);
+        learn_usb_mic();
 
         // 1. Poll button triggers (50 Hz) — guarded against NULL shmem (zero abort!)
         if (g_hid_ok && hidGetSharedmemAddr() != NULL) {
@@ -1342,8 +1498,23 @@ int main(int argc, char **argv) {
         } else if (g_want_record) {
             uint64_t last_act = __atomic_load_n(&g_last_activity_ms, __ATOMIC_ACQUIRE);
             uint64_t now_chk  = now_ms();
-            if (g_request_auto_stop) {
-                stop_recording("game_switch_or_io_err", false);
+            if (__atomic_load_n(&g_request_auto_stop, __ATOMIC_ACQUIRE)) {
+                char why[sizeof(g_auto_stop_why)];
+                snprintf(why, sizeof(why), "%s", g_auto_stop_why);
+                stop_recording(why, true);
+            } else if (g_rec_state == REC_WAITING_IDR &&
+                       now_chk - g_wait_start_ms > REC_FIRST_FRAME_TIMEOUT_MS) {
+                // Homebrew, ports and some games never hand video to grc:d: give up instead of waiting forever,
+                // otherwise the next button press would only cancel this wait.
+                // The file may be opening right now on a slow card: decide under the lock so it is never cut short.
+                mutexLock(&g_mkv_mutex);
+                bool still_waiting = g_rec_state == REC_WAITING_IDR;
+                if (still_waiting) __atomic_store_n(&g_want_record, false, __ATOMIC_RELEASE);
+                mutexUnlock(&g_mkv_mutex);
+                if (still_waiting) {
+                    stop_recording(__atomic_load_n(&g_wait_frames, __ATOMIC_RELAXED) ? "no_keyframe_from_game"
+                                                                                     : "no_video_from_game", true);
+                }
             } else if (g_rec_state == REC_RECORDING &&
                        now_chk > last_act &&
                        (now_chk - last_act) >= (uint64_t)g_rec_cfg.auto_stop_idle_sec * 1000ULL) {

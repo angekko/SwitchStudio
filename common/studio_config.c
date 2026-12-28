@@ -23,6 +23,9 @@ void studio_config_defaults(StudioConfig *cfg) {
     cfg->led_indicator             = true;
     cfg->auto_stop_idle_sec        = 120;
     cfg->usb_mic_universal         = true;
+    cfg->usb_mic_vid               = 0;
+    cfg->usb_mic_pid               = 0;
+    cfg->usb_mic_if                = 0;
     cfg->lang_mode                 = STUDIO_LANG_AUTO;
     cfg->live_platform             = 0;
     cfg->live_custom_url[0]        = '\0';
@@ -81,7 +84,8 @@ bool studio_config_load(StudioConfig *cfg) {
     }
 
     char line[160];
-    while (fgets(line, sizeof(line), f)) {
+    // Bounded: the sysmodule reads this during boot, so a damaged or huge file must not hold it.
+    for (int n = 0; n < 256 && fgets(line, sizeof(line), f); n++) {
         // Strip newline/CR
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ')) {
@@ -107,6 +111,19 @@ bool studio_config_load(StudioConfig *cfg) {
         else if (strcmp(k, "led_indicator") == 0)        cfg->led_indicator = (atoi(v) != 0);
         else if (strcmp(k, "auto_stop_idle_sec") == 0)   cfg->auto_stop_idle_sec = clamp_int(atoi(v), 30, 600);
         else if (strcmp(k, "usb_mic_universal") == 0)    cfg->usb_mic_universal = (atoi(v) != 0);
+        else if (strcmp(k, "usb_mic_learned") == 0) {
+            // VVVV:PPPP:interface (strtoul on purpose: sscanf would add ~40 KB to the sysmodule)
+            char *p1 = NULL, *p2 = NULL, *p3 = NULL;
+            unsigned long vid = strtoul(v, &p1, 16), pid = 0, ifn = 0;
+            if (*p1 == ':')       pid = strtoul(p1 + 1, &p2, 16);
+            if (p2 && *p2 == ':') ifn = strtoul(p2 + 1, &p3, 10);
+            bool complete = p3 && p2 > p1 + 1 && p3 > p2 + 1;
+            if (complete && vid && vid <= 0xFFFF && pid <= 0xFFFF && ifn < 32) {
+                cfg->usb_mic_vid = (uint16_t)vid;
+                cfg->usb_mic_pid = (uint16_t)pid;
+                cfg->usb_mic_if  = (uint8_t)ifn;
+            }
+        }
         else if (strcmp(k, "lang_mode") == 0)            cfg->lang_mode = clamp_int(atoi(v), 0, STUDIO_LANG_COUNT - 1);
         else if (strcmp(k, "live_platform") == 0)        cfg->live_platform = clamp_int(atoi(v), 0, 3);
         else if (strcmp(k, "live_custom_url") == 0) {
@@ -142,6 +159,9 @@ bool studio_config_save(const StudioConfig *cfg) {
     fprintf(f, "led_indicator=%d\n", cfg->led_indicator ? 1 : 0);
     fprintf(f, "auto_stop_idle_sec=%d\n", cfg->auto_stop_idle_sec);
     fprintf(f, "usb_mic_universal=%d\n", cfg->usb_mic_universal ? 1 : 0);
+    if (cfg->usb_mic_vid) {
+        fprintf(f, "usb_mic_learned=%04X:%04X:%u\n", cfg->usb_mic_vid, cfg->usb_mic_pid, cfg->usb_mic_if);
+    }
     fprintf(f, "lang_mode=%d\n", cfg->lang_mode);
     fprintf(f, "live_platform=%d\n", cfg->live_platform);
     if (cfg->live_custom_url[0]) {

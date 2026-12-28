@@ -42,6 +42,9 @@ typedef struct {
     bool led_indicator;             // Right Joy-Con / Pro Controller HOME Blue LED
     int auto_stop_idle_sec;         // Auto-save & stop if no frames for N sec (Sleep/Home)
     bool usb_mic_universal;         // Auto-unlock any UAC1 USB headset mic in usb:hs MITM
+    uint16_t usb_mic_vid;           // Learned headset whose mic is not where the default rule expects (0 = none)
+    uint16_t usb_mic_pid;
+    uint8_t  usb_mic_if;
     int lang_mode;                  // 0=Auto, 1=PT-BR, 2=English
     int live_platform;              // 0=YouTube, 1=Twitch, 2=Kick, 3=Custom
     char live_custom_url[104];      // Non-secret server URL for Kick / Custom RTMP(S)

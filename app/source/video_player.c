@@ -1,5 +1,6 @@
 #include "video_player.h"
 #include "audio_out.h"
+#include "gallery.h"
 #include "i18n.h"
 
 #include <stdio.h>
@@ -103,7 +104,8 @@ bool video_probe_thumbnail(SDL_Renderer *ren, const char *path, uint64_t file_si
     fmt->probesize = 131072;
     fmt->max_analyze_duration = 350000;
 
-    if (avformat_open_input(&fmt, path, NULL, NULL) < 0) {
+    char url[300];
+    if (avformat_open_input(&fmt, media_url(url, sizeof(url), path), NULL, NULL) < 0) {
         avformat_free_context(fmt);
         out->duration_ms = estimate_duration_ms(NULL, file_size_bytes);
         return false;
@@ -173,8 +175,9 @@ bool video_probe_thumbnail(SDL_Renderer *ren, const char *path, uint64_t file_si
 // ---------------------------------------------------------------------------
 // Fullscreen 720p30 MKV Video Player
 // ---------------------------------------------------------------------------
-#define VP_PCM_RING_FRAMES 32768
+#define VP_PCM_RING_FRAMES 131072 // 2.7 s: a jump may have to read past a hole in the picture
 #define VP_PCM_RING_MASK   (VP_PCM_RING_FRAMES - 1)
+#define VP_VIDEO_QUEUE     64 // ~2 s of compressed video waiting for the decoder
 
 struct VideoPlayer {
     AVFormatContext *fmt;
@@ -200,19 +203,30 @@ struct VideoPlayer {
     uint64_t wall_base_ms;
     int64_t  drop_audio_before_ms;
 
+    // Sound is read ~380 ms ahead of the picture, so the video packets passed on the way must wait here:
+    // the decoder only takes a few, and a lost packet corrupts every picture until the next keyframe.
+    AVPacket *vq[VP_VIDEO_QUEUE];
+    int      vq_head;
+    int      vq_count;
+    bool     draining; // End of file already signalled to the decoder
+
+    AVPacket *aud_pkt;     // Sound packet waiting for room in the ring
+    bool     aud_waiting;
+    int      scrub_x;      // Last finger position on the time bar
+
     bool     has_pending_vframe;
     int64_t  pending_vpts_ms;
     bool     first_frame_shown;
     bool     paused;
     bool     eof;
+    bool     ended; // Played to the very end: A restarts
     bool     audio_ok;
 
-    // Stereo 48 kHz int16_t PCM staging ring (~682 ms)
+    // Stereo 48 kHz int16_t PCM staging ring
     int16_t  pcm_ring[VP_PCM_RING_FRAMES * 2];
     uint32_t pcm_wr;
     uint32_t pcm_rd;
-    int64_t  pcm_tail_pts_ms;
-    bool     pcm_has_pts;
+    int64_t  pcm_tail_pts_ms; // Moment of the recording where the sound in the ring ends
 
     // Highlight timestamps parsed from *_highlights.txt
     int64_t  highlights_ms[VP_MAX_HIGHLIGHTS];
@@ -231,7 +245,8 @@ static uint32_t pcm_ring_avail(const VideoPlayer *vp) {
 static void pcm_ring_clear(VideoPlayer *vp) {
     vp->pcm_wr = 0;
     vp->pcm_rd = 0;
-    vp->pcm_has_pts = false;
+    if (vp->aud_waiting) av_packet_unref(vp->aud_pkt);
+    vp->aud_waiting = false;
 }
 
 static void pcm_ring_push_stereo(VideoPlayer *vp, const int16_t *src, size_t frames) {
@@ -266,6 +281,91 @@ static void vp_set_toast(VideoPlayer *vp, const char *msg) {
 static int64_t pts_to_ms(int64_t pts, AVRational tb) {
     if (pts == AV_NOPTS_VALUE) return 0;
     return av_rescale_q(pts, tb, (AVRational){ 1, 1000 });
+}
+
+static const int16_t k_silence[1024 * 2] = { 0 };
+
+static bool is_active_audio(const VideoPlayer *vp, const AVPacket *pkt) {
+    return vp->audio_ok && vp->aud_count > 0 && pkt->stream_index == vp->aud_streams[vp->active_aud] && pkt->size >= 2;
+}
+
+// Puts the waiting sound packet in the ring. Holes in the recording become silence, so the sound always matches
+// the picture; a hole longer than the ring is filled bit by bit. True when nothing is left waiting.
+static bool vp_push_waiting_audio(VideoPlayer *vp) {
+    if (!vp->aud_waiting) return true;
+    AVPacket *pkt = vp->aud_pkt;
+    bool mono      = vp->aud_channels[vp->active_aud] == 1;
+    int64_t apts   = pts_to_ms(pkt->pts, vp->fmt->streams[pkt->stream_index]->time_base);
+    int64_t frames = pkt->size / (mono ? 2 : 4);
+    if (frames > VP_PCM_RING_FRAMES / 4) frames = VP_PCM_RING_FRAMES / 4; // Damaged file
+    int64_t room   = (int64_t)VP_PCM_RING_FRAMES - (int64_t)pcm_ring_avail(vp) - frames;
+    int64_t hole_ms = apts - vp->pcm_tail_pts_ms;
+
+    // Above 5 s the picture has stopped too (the console slept, for example): skip the dead time
+    if (hole_ms > 10 && hole_ms < 5000) {
+        int64_t fill_ms = room > 0 ? room / 48 : 0;
+        if (fill_ms > hole_ms) fill_ms = hole_ms;
+        for (int64_t left = fill_ms * 48; left > 0; left -= 1024) {
+            pcm_ring_push_stereo(vp, k_silence, left > 1024 ? 1024 : (size_t)left);
+        }
+        vp->pcm_tail_pts_ms += fill_ms;
+        if (fill_ms < hole_ms) return false;
+    } else if (room < 0) {
+        return false;
+    }
+    if (mono) pcm_ring_push_mono(vp, (const int16_t *)pkt->data, (size_t)frames);
+    else      pcm_ring_push_stereo(vp, (const int16_t *)pkt->data, (size_t)frames);
+    vp->pcm_tail_pts_ms = apts + (frames * 1000) / 48000;
+    av_packet_unref(pkt);
+    vp->aud_waiting = false;
+    return true;
+}
+
+// Takes over a sound packet that was just read (only when none is waiting).
+static void vp_take_audio(VideoPlayer *vp, AVPacket *pkt) {
+    av_packet_move_ref(vp->aud_pkt, pkt);
+    vp->aud_waiting = true;
+    vp_push_waiting_audio(vp);
+}
+
+static void vq_clear(VideoPlayer *vp) {
+    while (vp->vq_count > 0) {
+        av_packet_free(&vp->vq[vp->vq_head]);
+        vp->vq_head = (vp->vq_head + 1) % VP_VIDEO_QUEUE;
+        vp->vq_count--;
+    }
+}
+
+static void vq_push(VideoPlayer *vp, AVPacket *pkt) {
+    AVPacket *keep = av_packet_alloc();
+    if (!keep) return;
+    av_packet_move_ref(keep, pkt);
+    vp->vq[(vp->vq_head + vp->vq_count++) % VP_VIDEO_QUEUE] = keep;
+}
+
+// Decodes the next picture into vp->vframe, feeding the decoder from the queue as it asks for more.
+static bool vp_next_frame(VideoPlayer *vp) {
+    while (true) {
+        int r = avcodec_receive_frame(vp->vctx, vp->vframe);
+        if (r == 0) {
+            vp->pending_vpts_ms = pts_to_ms(vp->vframe->best_effort_timestamp,
+                                            vp->fmt->streams[vp->vid_stream]->time_base);
+            return true;
+        }
+        if (r != AVERROR(EAGAIN) && (vp->draining || vp->vq_count == 0)) return false; // Drained, or nothing left to try
+        if (vp->vq_count > 0) {
+            AVPacket *p = vp->vq[vp->vq_head];
+            vp->vq_head = (vp->vq_head + 1) % VP_VIDEO_QUEUE;
+            vp->vq_count--;
+            avcodec_send_packet(vp->vctx, p); // A damaged packet is skipped; the next keyframe recovers
+            av_packet_free(&p);
+        } else if (vp->eof && !vp->draining) {
+            vp->draining = true;
+            avcodec_send_packet(vp->vctx, NULL);
+        } else {
+            return false;
+        }
+    }
 }
 
 static void load_highlights_for(VideoPlayer *vp, const char *mkv_path) {
@@ -338,7 +438,8 @@ VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *
     vp->fmt->probesize = 262144;
     vp->fmt->max_analyze_duration = 500000;
 
-    if (avformat_open_input(&vp->fmt, path, NULL, NULL) < 0) {
+    char url[300];
+    if (avformat_open_input(&vp->fmt, media_url(url, sizeof(url), path), NULL, NULL) < 0) {
         avformat_free_context(vp->fmt);
         free(vp);
         return NULL;
@@ -388,11 +489,13 @@ VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *
 
     vp->vframe  = av_frame_alloc();
     vp->pkt     = av_packet_alloc();
+    vp->aud_pkt = av_packet_alloc();
+    vp->scrub_x = -1;
     SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_BT709);
     vp->yuv_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_IYUV,
                                     SDL_TEXTUREACCESS_STREAMING,
                                     vp->width, vp->height);
-    if (!vp->vframe || !vp->pkt || !vp->yuv_tex) {
+    if (!vp->vframe || !vp->pkt || !vp->aud_pkt || !vp->yuv_tex) {
         video_player_close(vp);
         return NULL;
     }
@@ -407,7 +510,7 @@ VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *
     vp->wall_base_ms  = SDL_GetTicks64();
 
     // Prime the very first frame immediately so there is zero black flash on open
-    for (int tries = 0; tries < 60 && !vp->first_frame_shown; tries++) {
+    for (int tries = 0; tries < 60 && !vp->first_frame_shown && !vp->aud_waiting; tries++) {
         if (av_read_frame(vp->fmt, vp->pkt) < 0) {
             vp->eof = true;
             break;
@@ -424,13 +527,8 @@ VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *
                     vp->wall_base_ms   = SDL_GetTicks64();
                 }
             }
-        } else if (vp->aud_count > 0 && si == vp->aud_streams[vp->active_aud] && vp->pkt->size >= 2) {
-            int ch = vp->aud_channels[vp->active_aud];
-            if (ch == 1) {
-                pcm_ring_push_mono(vp, (const int16_t *)vp->pkt->data, (size_t)vp->pkt->size / 2);
-            } else {
-                pcm_ring_push_stereo(vp, (const int16_t *)vp->pkt->data, (size_t)vp->pkt->size / 4);
-            }
+        } else if (is_active_audio(vp, vp->pkt)) {
+            vp_take_audio(vp, vp->pkt);
         }
         av_packet_unref(vp->pkt);
     }
@@ -444,8 +542,10 @@ void video_player_close(VideoPlayer *vp) {
         audio_out_close();
         vp->audio_ok = false;
     }
+    vq_clear(vp);
     if (vp->yuv_tex) SDL_DestroyTexture(vp->yuv_tex);
     if (vp->pkt)     av_packet_free(&vp->pkt);
+    if (vp->aud_pkt) av_packet_free(&vp->aud_pkt);
     if (vp->vframe)  av_frame_free(&vp->vframe);
     if (vp->vctx)    avcodec_free_context(&vp->vctx);
     if (vp->fmt)     avformat_close_input(&vp->fmt);
@@ -458,8 +558,15 @@ static void pump_audio_to_hw(VideoPlayer *vp) {
 
     // Keep ~100-130 ms queued in audout (5-6 buffers of 21.3ms)
     int16_t chunk[1024 * 2];
-    while (audio_out_can_accept() && pcm_ring_avail(vp) >= 1024 && audio_out_queued_ms() < 125) {
-        for (int i = 0; i < 1024; i++) {
+    while (audio_out_can_accept() && audio_out_queued_ms() < 125) {
+        uint32_t avail = pcm_ring_avail(vp);
+        // The last block of the recording is shorter: complete it with silence
+        if (avail == 0 || (avail < 1024 && (!vp->eof || vp->aud_waiting))) break;
+        for (uint32_t i = 0; i < 1024; i++) {
+            if (i >= avail) {
+                chunk[i * 2 + 0] = chunk[i * 2 + 1] = 0;
+                continue;
+            }
             uint32_t idx = vp->pcm_rd & VP_PCM_RING_MASK;
             chunk[i * 2 + 0] = vp->pcm_ring[idx * 2 + 0];
             chunk[i * 2 + 1] = vp->pcm_ring[idx * 2 + 1];
@@ -486,57 +593,36 @@ void video_player_update(VideoPlayer *vp) {
     // Feed hardware audio first so audio never underruns
     pump_audio_to_hw(vp);
 
+    // The speaker ran dry (long hole), so the clock goes on alone: play the last bit of sound now,
+    // and whatever comes next has to join the clock where it is
+    if (vp->audio_ok && audio_out_queued_ms() == 0 && pcm_ring_avail(vp) < 1024 && clock_ms > vp->pcm_tail_pts_ms) {
+        if (pcm_ring_avail(vp) > 0) pcm_ring_push_stereo(vp, k_silence, 1024 - pcm_ring_avail(vp));
+        vp->pcm_tail_pts_ms = clock_ms + ((int64_t)pcm_ring_avail(vp) * 1000) / 48000;
+    }
+    vp_push_waiting_audio(vp);
+
     // Pull a bounded batch of packets per frame so UI stays locked at 60 FPS
     int max_steps = 16;
     while (!vp->eof && max_steps-- > 0) {
-        bool need_audio = (vp->aud_count > 0 && pcm_ring_avail(vp) < 12288);
-        bool need_video = (!vp->has_pending_vframe);
+        if (!vp->has_pending_vframe) vp->has_pending_vframe = vp_next_frame(vp);
+
+        bool need_audio = vp->aud_count > 0 && vp->audio_ok && pcm_ring_avail(vp) < 12288;
+        bool need_video = !vp->has_pending_vframe;
         if (!need_audio && !need_video) break;
+        // Never read what there is no room to keep
+        if (vp->vq_count >= VP_VIDEO_QUEUE || vp->aud_waiting) break;
 
-        // First drain any already-decoded frame from multi-threaded H.264 decoder
-        if (!vp->has_pending_vframe) {
-            if (avcodec_receive_frame(vp->vctx, vp->vframe) == 0) {
-                vp->has_pending_vframe = true;
-                vp->pending_vpts_ms = pts_to_ms(vp->vframe->best_effort_timestamp,
-                                                vp->fmt->streams[vp->vid_stream]->time_base);
-                continue;
-            }
-        }
-
-        int r = av_read_frame(vp->fmt, vp->pkt);
-        if (r < 0) {
-            // Drain decoder at EOF
-            avcodec_send_packet(vp->vctx, NULL);
-            if (!vp->has_pending_vframe && avcodec_receive_frame(vp->vctx, vp->vframe) == 0) {
-                vp->has_pending_vframe = true;
-                vp->pending_vpts_ms = pts_to_ms(vp->vframe->best_effort_timestamp,
-                                                vp->fmt->streams[vp->vid_stream]->time_base);
-            }
-            vp->eof = true;
+        if (av_read_frame(vp->fmt, vp->pkt) < 0) {
+            vp->eof = true; // vp_next_frame() drains the queue and the decoder from here on
             break;
         }
 
         int si = vp->pkt->stream_index;
         if (si == vp->vid_stream) {
-            avcodec_send_packet(vp->vctx, vp->pkt);
-            if (!vp->has_pending_vframe && avcodec_receive_frame(vp->vctx, vp->vframe) == 0) {
-                vp->has_pending_vframe = true;
-                vp->pending_vpts_ms = pts_to_ms(vp->vframe->best_effort_timestamp,
-                                                vp->fmt->streams[vp->vid_stream]->time_base);
-            }
-        } else if (vp->aud_count > 0 && si == vp->aud_streams[vp->active_aud] && vp->pkt->size >= 2) {
+            vq_push(vp, vp->pkt);
+        } else if (is_active_audio(vp, vp->pkt)) {
             int64_t apts = pts_to_ms(vp->pkt->pts, vp->fmt->streams[si]->time_base);
-            if (apts >= vp->drop_audio_before_ms) {
-                int ch = vp->aud_channels[vp->active_aud];
-                size_t frames = (ch == 1) ? ((size_t)vp->pkt->size / 2) : ((size_t)vp->pkt->size / 4);
-                if (ch == 1) {
-                    pcm_ring_push_mono(vp, (const int16_t *)vp->pkt->data, frames);
-                } else {
-                    pcm_ring_push_stereo(vp, (const int16_t *)vp->pkt->data, frames);
-                }
-                vp->pcm_tail_pts_ms = apts + (int64_t)((frames * 1000ULL) / 48000ULL);
-                vp->pcm_has_pts = true;
-            }
+            if (apts >= vp->drop_audio_before_ms) vp_take_audio(vp, vp->pkt);
         }
         av_packet_unref(vp->pkt);
     }
@@ -545,7 +631,7 @@ void video_player_update(VideoPlayer *vp) {
     pump_audio_to_hw(vp);
 
     // Gentle PLL phase-lock of wall clock to actual heard audio position (keeps lip-sync within ~15ms!)
-    if (vp->audio_ok && vp->pcm_has_pts && audio_out_queued_ms() > 0) {
+    if (vp->audio_ok && audio_out_queued_ms() > 0) {
         int64_t buffered_ms = ((int64_t)pcm_ring_avail(vp) * 1000LL) / 48000LL + audio_out_queued_ms();
         int64_t heard_ms = vp->pcm_tail_pts_ms - buffered_ms;
         int64_t err = heard_ms - clock_ms;
@@ -571,22 +657,14 @@ void video_player_update(VideoPlayer *vp) {
             vp->has_pending_vframe = false;
 
             // If we fell slightly behind (>75ms), immediately decode 1 catch-up frame
-            if (clock_ms - vp->current_pos_ms > 75 && !vp->eof) {
-                if (avcodec_receive_frame(vp->vctx, vp->vframe) == 0) {
-                    vp->has_pending_vframe = true;
-                    vp->pending_vpts_ms = pts_to_ms(vp->vframe->best_effort_timestamp,
-                                                    vp->fmt->streams[vp->vid_stream]->time_base);
-                }
-            }
+            if (clock_ms - vp->current_pos_ms > 75) vp->has_pending_vframe = vp_next_frame(vp);
         }
     } else if (vp->eof) {
-        // Drain any remaining buffered frames inside multi-threaded decoder
-        if (avcodec_receive_frame(vp->vctx, vp->vframe) == 0) {
-            vp->has_pending_vframe = true;
-            vp->pending_vpts_ms = pts_to_ms(vp->vframe->best_effort_timestamp,
-                                            vp->fmt->streams[vp->vid_stream]->time_base);
-        } else if (pcm_ring_avail(vp) < 1024 && audio_out_queued_ms() == 0) {
+        // Show the pictures still waiting in the queue and in the decoder
+        vp->has_pending_vframe = vp_next_frame(vp);
+        if (!vp->has_pending_vframe && !vp->aud_waiting && pcm_ring_avail(vp) == 0 && audio_out_queued_ms() == 0) {
             // Reached end of recording cleanly
+            vp->ended  = true;
             vp->paused = true;
             vp->current_pos_ms = vp->duration_ms;
             vp->osd_timer = 240;
@@ -601,7 +679,7 @@ void video_player_update(VideoPlayer *vp) {
 
 void video_player_toggle_pause(VideoPlayer *vp) {
     if (!vp) return;
-    if (vp->eof && vp->paused && vp->current_pos_ms >= vp->duration_ms - 250) {
+    if (vp->ended) {
         // Replay cleanly from start!
         video_player_seek_ms(vp, 0);
         vp->paused = false;
@@ -614,11 +692,80 @@ void video_player_toggle_pause(VideoPlayer *vp) {
     vp->osd_timer = 180;
     if (vp->paused) {
         vp->clock_base_ms = vp->current_pos_ms;
-        if (vp->audio_ok) audio_out_flush();
+        if (vp->audio_ok) {
+            // The sound already sent to the speaker but not heard yet goes back to the ring, so resuming skips nothing
+            uint32_t back = (uint32_t)audio_out_queued_ms() * 48;
+            uint32_t room = VP_PCM_RING_FRAMES - pcm_ring_avail(vp);
+            if (back > room)       back = room;
+            if (back > vp->pcm_rd) back = vp->pcm_rd;
+            vp->pcm_rd -= back;
+            audio_out_flush();
+        }
     } else {
         vp->clock_base_ms = vp->current_pos_ms;
         vp->wall_base_ms  = SDL_GetTicks64();
     }
+}
+
+// First cluster at or after byte `from`; false if there is none before `limit` or in the next 8 MB
+// (a cluster is ~3 MB; never keep the screen waiting for a whole file).
+static bool find_cluster_from(AVIOContext *pb, uint8_t *buf, int cap, int64_t from, int64_t limit, int64_t *pos, int64_t *ts) {
+    if (limit > from + 8 * 1024 * 1024) limit = from + 8 * 1024 * 1024;
+    while (from < limit) {
+        if (avio_seek(pb, from, SEEK_SET) < 0) return false;
+        int n = avio_read(pb, buf, cap);
+        if (n < CLUSTER_MARK_MAX) return false;
+        int at = find_cluster_mark(buf, n, ts);
+        if (at >= 0) {
+            *pos = from + at;
+            return *pos < limit;
+        }
+        if (n < cap) return false;      // End of file
+        from += cap - CLUSTER_MARK_MAX; // A mark may straddle two reads
+    }
+    return false;
+}
+
+// Recordings have no index, so FFmpeg would read everything up to the target (hundreds of MB in a long video).
+// Find the right cluster with a few guesses and hand it to FFmpeg as an index entry.
+static void index_target(VideoPlayer *vp, AVStream *st, int64_t target_ms) {
+    enum { CHUNK = 256 * 1024, CLOSE_MS = 4000 };
+    AVIOContext *pb = vp->fmt->pb;
+    int64_t lo_pos = 0, lo_ms = 0, hi_pos = pb ? avio_size(pb) : 0, hi_ms = vp->duration_ms;
+    if (hi_pos <= 0 || hi_ms <= 0) return;
+
+    int64_t want = av_rescale_q(target_ms, (AVRational){ 1, 1000 }, st->time_base);
+    int near = av_index_search_timestamp(st, want, AVSEEK_FLAG_BACKWARD);
+    if (near >= 0) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, near);
+        lo_pos = e->pos;
+        lo_ms  = pts_to_ms(e->timestamp, st->time_base);
+    }
+    if (target_ms - lo_ms <= CLOSE_MS) return;
+
+    uint8_t *buf = (uint8_t *)malloc(CHUNK);
+    if (!buf) return;
+    for (int i = 0; i < 12 && target_ms - lo_ms > CLOSE_MS && hi_pos - lo_pos > 1; i++) {
+        int64_t guess = lo_pos + (hi_pos - lo_pos) / 2;
+        if ((i % 3) != 2 && hi_ms > lo_ms) { // Two informed guesses, then one plain halving, so it always converges
+            guess = lo_pos + (int64_t)((double)(hi_pos - lo_pos) * (double)(target_ms - 2000 - lo_ms) / (double)(hi_ms - lo_ms));
+        }
+        if (guess <= lo_pos) guess = lo_pos + 1;
+        if (guess >= hi_pos) guess = hi_pos - 1;
+
+        int64_t pos = 0, ms = 0;
+        if (!find_cluster_from(pb, buf, CHUNK, guess, hi_pos, &pos, &ms)) {
+            hi_pos = guess;
+        } else if (ms > target_ms) {
+            hi_pos = guess;
+            hi_ms  = ms;
+        } else {
+            lo_pos = pos;
+            lo_ms  = ms;
+            av_add_index_entry(st, pos, av_rescale_q(ms, (AVRational){ 1, 1000 }, st->time_base), 0, 0, AVINDEX_KEYFRAME);
+        }
+    }
+    free(buf);
 }
 
 void video_player_seek_ms(VideoPlayer *vp, int64_t target_ms) {
@@ -629,64 +776,83 @@ void video_player_seek_ms(VideoPlayer *vp, int64_t target_ms) {
 
     AVStream *st = vp->fmt->streams[vp->vid_stream];
     int64_t seek_ts = av_rescale_q(target_ms, (AVRational){ 1, 1000 }, st->time_base);
+    index_target(vp, st, target_ms);
 
     if (av_seek_frame(vp->fmt, vp->vid_stream, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) {
         avformat_seek_file(vp->fmt, vp->vid_stream, INT64_MIN, seek_ts, seek_ts, AVSEEK_FLAG_BACKWARD);
     }
     avcodec_flush_buffers(vp->vctx);
+    vq_clear(vp);
+    vp->draining = false;
     pcm_ring_clear(vp);
+    vp->pcm_tail_pts_ms = target_ms - 30; // Sound is taken from here on
     if (vp->audio_ok) audio_out_flush();
 
     vp->has_pending_vframe   = false;
+    vp->ended                = false;
     vp->eof                  = false;
     vp->drop_audio_before_ms = target_ms - 40;
     vp->osd_timer            = 180;
 
-    // Decode forward cleanly to show the target frame immediately (bounded at 450 packets)
-    bool got_any = false;
-    int64_t shown_pts = target_ms;
-    for (int tries = 0; tries < 450; tries++) {
-        if (av_read_frame(vp->fmt, vp->pkt) < 0) {
-            avcodec_send_packet(vp->vctx, NULL);
-            if (avcodec_receive_frame(vp->vctx, vp->vframe) == 0) {
-                upload_frame_to_texture(vp, vp->vframe);
-                shown_pts = pts_to_ms(vp->vframe->best_effort_timestamp, st->time_base);
-                got_any = true;
+    // Read up to the target keeping only the packets since the last keyframe before it, then decode those
+    // and show the picture that is on screen at that moment.
+    AVFrame *last = av_frame_alloc(); // Newest picture decoded before vp->vframe
+    bool reached = false, shown = false;
+    int64_t pos_ms = target_ms, last_ms = target_ms;
+    av_frame_unref(vp->vframe);
+    for (int tries = 0; last && !shown && tries < 2000; tries++) {
+        if (reached || vp->eof || vp->aud_waiting) {
+            if (vp->vframe->data[0]) {
+                av_frame_unref(last);
+                av_frame_move_ref(last, vp->vframe);
+                last_ms = vp->pending_vpts_ms;
             }
-            break;
+            if (vp_next_frame(vp)) {
+                if (vp->pending_vpts_ms > target_ms + 35 && last->data[0]) {
+                    // The picture stands still at the target (hole in the recording): this one comes later
+                    upload_frame_to_texture(vp, last);
+                    vp->has_pending_vframe = true;
+                    shown = true;
+                } else if (vp->pending_vpts_ms + 35 >= target_ms) {
+                    upload_frame_to_texture(vp, vp->vframe);
+                    pos_ms = vp->pending_vpts_ms;
+                    shown  = true;
+                }
+                continue;
+            }
+            // Nothing newer until the end of the file, or for longer than the sound that fits in the ring
+            if (vp->eof || vp->aud_waiting) {
+                if (last->data[0]) {
+                    upload_frame_to_texture(vp, last);
+                    if (vp->eof) pos_ms = last_ms;
+                    shown = true;
+                }
+                break;
+            }
+        }
+        if (av_read_frame(vp->fmt, vp->pkt) < 0) {
+            vp->eof = true;
+            continue;
         }
         int si = vp->pkt->stream_index;
         if (si == vp->vid_stream) {
-            if (avcodec_send_packet(vp->vctx, vp->pkt) == 0) {
-                while (avcodec_receive_frame(vp->vctx, vp->vframe) == 0) {
-                    int64_t fpts = pts_to_ms(vp->vframe->best_effort_timestamp, st->time_base);
-                    upload_frame_to_texture(vp, vp->vframe);
-                    shown_pts = fpts;
-                    got_any = true;
-                    if (fpts + 35 >= target_ms) {
-                        av_packet_unref(vp->pkt);
-                        goto seek_done;
-                    }
-                }
-            }
-        } else if (vp->aud_count > 0 && si == vp->aud_streams[vp->active_aud] && vp->pkt->size >= 2) {
+            int64_t vpts = pts_to_ms(vp->pkt->pts, st->time_base);
+            if ((vp->pkt->flags & AV_PKT_FLAG_KEY) && vpts <= target_ms) vq_clear(vp);
+            // Very long gap between keyframes: decode on the way
+            while (vp->vq_count >= VP_VIDEO_QUEUE && vp_next_frame(vp)) { }
+            if (vp->vq_count < VP_VIDEO_QUEUE) vq_push(vp, vp->pkt);
+            if (vpts + 35 >= target_ms) reached = true;
+        } else if (is_active_audio(vp, vp->pkt)) {
             int64_t apts = pts_to_ms(vp->pkt->pts, vp->fmt->streams[si]->time_base);
-            if (apts >= target_ms - 30) {
-                int ch = vp->aud_channels[vp->active_aud];
-                size_t frames = (ch == 1) ? ((size_t)vp->pkt->size / 2) : ((size_t)vp->pkt->size / 4);
-                if (ch == 1) pcm_ring_push_mono(vp, (const int16_t *)vp->pkt->data, frames);
-                else         pcm_ring_push_stereo(vp, (const int16_t *)vp->pkt->data, frames);
-                vp->pcm_tail_pts_ms = apts + (int64_t)((frames * 1000ULL) / 48000ULL);
-                vp->pcm_has_pts = true;
-            }
+            if (apts >= target_ms - 30) vp_take_audio(vp, vp->pkt);
         }
         av_packet_unref(vp->pkt);
     }
+    av_frame_free(&last);
 
-seek_done:
-    if (got_any) vp->first_frame_shown = true;
-    vp->current_pos_ms = shown_pts;
-    vp->clock_base_ms  = shown_pts;
+    if (shown) vp->first_frame_shown = true;
+    vp->current_pos_ms = pos_ms;
+    vp->clock_base_ms  = pos_ms;
     vp->wall_base_ms   = SDL_GetTicks64();
 }
 
@@ -706,9 +872,9 @@ void video_player_toggle_audio_track(VideoPlayer *vp) {
         return;
     }
     vp->active_aud = (vp->active_aud + 1) % vp->aud_count;
-    pcm_ring_clear(vp);
-    if (vp->audio_ok) audio_out_flush();
-    vp->drop_audio_before_ms = vp->current_pos_ms - 20;
+    bool ended = vp->ended;
+    video_player_seek_ms(vp, vp->current_pos_ms); // The new track was not buffered: reread it from this point
+    vp->ended = ended;
     vp_set_toast(vp, vp->active_aud == 0 ? T("Trilha 1: Jogo + Voz (Estéreo)", "Track 1: Game + Voice (Stereo)")
                                          : T("Trilha 2: Voz Isolada (Mono)", "Track 2: Isolated Voice (Mono)"));
 }
@@ -770,6 +936,8 @@ bool video_player_handle_touch(VideoPlayer *vp, int tx, int ty, bool just_down) 
 
     // Timeline scrubbing bar (bottom: x=104..1176, y=612..656)
     if (vp->osd_timer > 0 && ui_pt_in_rect(tx, ty, 96, 608, 1088, 52) && vp->duration_ms > 0) {
+        if (!just_down && tx == vp->scrub_x) return false; // Finger resting: already there
+        vp->scrub_x = tx;
         float frac = (float)(tx - 104) / (float)(1176 - 104);
         if (frac < 0.0f) frac = 0.0f;
         if (frac > 1.0f) frac = 1.0f;

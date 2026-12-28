@@ -1,6 +1,6 @@
 .PHONY: all sysmodule app clean release test
 
-VERSION := 3.2.0
+VERSION := 3.2.1
 DIST    := release
 
 all: sysmodule app
@@ -14,6 +14,9 @@ app:
 test:
 	@gcc -Wall -Wextra -Werror -Icommon tests/test_live_ctrl.c -o /tmp/test_live_ctrl && /tmp/test_live_ctrl
 	@rm -f /tmp/test_live_ctrl
+	@gcc -Wall -Wextra -Werror -Icommon tests/test_stop_reason.c -o /tmp/test_stop_reason && /tmp/test_stop_reason
+	@rm -f /tmp/test_stop_reason
+	@bash tests/sim/run.sh
 
 release: all
 	@rm -rf $(DIST)

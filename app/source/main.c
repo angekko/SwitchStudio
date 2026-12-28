@@ -12,15 +12,17 @@
 #include <switch.h>
 
 #include "audio_out.h"
+#include "gallery.h"
 #include "i18n.h"
 #include "live_control.h"
 #include "live_tab.h"
 #include "mic_capture.h"
+#include "stop_reason.h"
 #include "studio_config.h"
 #include "ui_gfx.h"
 #include "video_player.h"
 
-#define APP_VER_STR "3.2.0"
+#define APP_VER_STR "3.2.1"
 
 bool g_lang_pt     = true;
 bool g_sys_lang_pt = true;
@@ -31,6 +33,8 @@ bool g_sys_lang_pt = true;
 #define TEST_PLAY_ALIGNED ((TEST_PLAY_BYTES + 0xFFF) & ~0xFFF)
 
 #define MAX_VIDEOS   64
+#define MAX_THUMBS 24     // Cached thumbnails (saves RAM)
+#define GALLERY_VISIBLE 6 // 3 columns x 2 rows
 #define WAVE_BARS    56
 
 static alignas(0x1000) uint8_t g_mic_pool[MIC_NUM_BUFS * MIC_BUF_BYTES];
@@ -193,8 +197,7 @@ static void format_pretty_video_name(const char *raw, char *out, size_t cap) {
         snprintf(out, cap, "%02u/%02u/%04u  •  %02u:%02u:%02u", dy, mo, yr, hh, mm, ss);
         return;
     }
-    strncpy(out, raw, cap - 1);
-    out[cap - 1] = '\0';
+    copy_str(out, cap, raw);
     size_t l = strlen(out);
     if (l > 4 && strcmp(out + l - 4, ".mkv") == 0) out[l - 4] = '\0';
 }
@@ -245,6 +248,16 @@ static int cmp_video_desc(const void *a, const void *b) {
     return strcmp(vb->name, va->name);
 }
 
+static __attribute__((noinline)) void fill_video_details(VideoEntry *v) {
+    format_pretty_video_name(v->name, v->pretty_title, sizeof(v->pretty_title));
+
+    char full[220];
+    snprintf(full, sizeof(full), "%s/%s", STUDIO_DIR_OUTPUT, v->name);
+    struct stat st;
+    v->size_bytes = (stat(full, &st) == 0) ? (uint64_t)st.st_size : 0;
+    v->highlights = count_highlights_for(v->name);
+}
+
 static void scan_videos(void) {
     free_video_thumbs();
     g_video_count = 0;
@@ -253,23 +266,21 @@ static void scan_videos(void) {
     if (!d) return;
 
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && g_video_count < MAX_VIDEOS) {
+    // Look at every file and keep the newest MAX_VIDEOS: the folder order is not by date,
+    // so stopping at the first 64 could hide the recording that was just made.
+    while ((ent = readdir(d)) != NULL) {
         size_t l = strlen(ent->d_name);
         if (l > 4 && strcmp(ent->d_name + l - 4, ".mkv") == 0) {
-            VideoEntry *v = &g_videos[g_video_count];
-            memset(v, 0, sizeof(*v));
-            copy_str(v->name, sizeof(v->name), ent->d_name);
-            format_pretty_video_name(v->name, v->pretty_title, sizeof(v->pretty_title));
-
-            char full[220];
-            snprintf(full, sizeof(full), "%s/%s", STUDIO_DIR_OUTPUT, v->name);
-            struct stat st;
-            v->size_bytes = (stat(full, &st) == 0) ? (uint64_t)st.st_size : 0;
-            v->highlights = count_highlights_for(v->name);
-            g_video_count++;
+            int slot = newest_slot(g_videos[0].name, sizeof(VideoEntry), g_video_count, MAX_VIDEOS, ent->d_name);
+            if (slot < 0) continue;
+            memset(&g_videos[slot], 0, sizeof(g_videos[slot]));
+            copy_str(g_videos[slot].name, sizeof(g_videos[slot].name), ent->d_name);
+            if (slot == g_video_count) g_video_count++;
         }
     }
     closedir(d);
+
+    for (int i = 0; i < g_video_count; i++) fill_video_details(&g_videos[i]);
 
     if (g_video_count > 1) {
         qsort(g_videos, (size_t)g_video_count, sizeof(VideoEntry), cmp_video_desc);
@@ -280,30 +291,44 @@ static void scan_videos(void) {
 static void lazy_probe_one_thumbnail(int start_idx) {
     if (!g_ui.renderer || g_video_count <= 0) return;
 
-    // Prioritize visible cards first, then rest (cap cached thumbnails at 24 to save RAM)
-    int loaded = 0;
+    bool loaded[MAX_VIDEOS], tried[MAX_VIDEOS];
     for (int i = 0; i < g_video_count; i++) {
-        if (g_videos[i].thumb) loaded++;
+        loaded[i] = g_videos[i].thumb != NULL;
+        tried[i]  = g_videos[i].probed;
     }
-    if (loaded >= 24) return;
+    int old = -1;
+    int i   = thumb_next(loaded, tried, g_video_count, start_idx, GALLERY_VISIBLE, MAX_THUMBS, &old);
+    if (i < 0) return;
+    if (old >= 0) {
+        SDL_DestroyTexture(g_videos[old].thumb);
+        g_videos[old].thumb  = NULL;
+        g_videos[old].probed = false;
+    }
 
-    for (int step = 0; step < g_video_count; step++) {
-        int i = (start_idx + step) % g_video_count;
-        if (!g_videos[i].probed) {
-            g_videos[i].probed = true;
-            char full[240];
-            snprintf(full, sizeof(full), "%s/%s", STUDIO_DIR_OUTPUT, g_videos[i].name);
-            VideoProbeInfo info;
-            if (video_probe_thumbnail(g_ui.renderer, full, g_videos[i].size_bytes, &info)) {
-                g_videos[i].duration_ms  = info.duration_ms;
-                g_videos[i].audio_tracks = info.audio_tracks;
-                g_videos[i].width        = info.width;
-                g_videos[i].height       = info.height;
-                g_videos[i].thumb        = info.thumb;
-            }
-            return; // Only 1 per frame!
-        }
+    g_videos[i].probed = true;
+    char full[240];
+    snprintf(full, sizeof(full), "%s/%s", STUDIO_DIR_OUTPUT, g_videos[i].name);
+    VideoProbeInfo info;
+    if (video_probe_thumbnail(g_ui.renderer, full, g_videos[i].size_bytes, &info)) {
+        g_videos[i].duration_ms  = info.duration_ms;
+        g_videos[i].audio_tracks = info.audio_tracks;
+        g_videos[i].width        = info.width;
+        g_videos[i].height       = info.height;
+        g_videos[i].thumb        = info.thumb;
     }
+}
+
+// Reads the folder again without losing the user's place in the list.
+static void rescan_videos(int *sel, int *scroll_row) {
+    char keep[sizeof(g_videos[0].name)] = "";
+    if (*sel >= 0 && *sel < g_video_count) copy_str(keep, sizeof(keep), g_videos[*sel].name);
+    scan_videos();
+    if (*sel >= g_video_count) *sel = g_video_count > 0 ? g_video_count - 1 : 0;
+    for (int i = 0; i < g_video_count; i++) {
+        if (strcmp(g_videos[i].name, keep) == 0) *sel = i;
+    }
+    if (*scroll_row > *sel / 3)     *scroll_row = *sel / 3;
+    if (*scroll_row < *sel / 3 - 1) *scroll_row = *sel / 3 - 1;
 }
 
 static void delete_video_entry(int idx) {
@@ -1032,7 +1057,8 @@ static void render_tab_videos(int vid_sel, int scroll_row) {
             SDL_RenderCopy(g_ui.renderer, g_videos[i].thumb, NULL, &dst);
         } else {
             ui_text_center_xy(&g_ui, FONT_XS, tx + tw / 2, ty + th / 2, COL_DIM,
-                              T("Carregando miniatura...", "Loading thumbnail..."));
+                              g_videos[i].probed ? T("Sem miniatura", "No thumbnail")
+                                                 : T("Carregando miniatura...", "Loading thumbnail..."));
         }
 
         // Bottom gradient scrim on thumbnail for readable badges
@@ -1123,7 +1149,7 @@ static void render_tab_system(void) {
     snprintf(sline, sizeof(sline), T("Estado: %s   (uptime: %ss)", "State: %s   (uptime: %ss)"), g_sys_state, g_sys_uptime);
     ui_text_clipped(&g_ui, FONT_MD, lx + 16, y + 14, 524, g_sys_found ? COL_GREEN : COL_AMBER, sline);
 
-    snprintf(sline, sizeof(sline), T("Última parada: %s", "Last stop: %s"), g_sys_stop[0] ? g_sys_stop : "-");
+    snprintf(sline, sizeof(sline), T("Última parada: %s", "Last stop: %s"), g_sys_stop[0] ? stop_reason_text(g_sys_stop, g_lang_pt) : "-");
     ui_text_clipped(&g_ui, FONT_SM, lx + 16, y + 48, 524, COL_TEXT, sline);
 
     ui_text(&g_ui, FONT_XS, lx + 16, y + 82, COL_CYAN, T("USB:HS MITM (Headsets USB Universais):", "USB:HS MITM (Universal USB Headsets):"));
@@ -1298,6 +1324,8 @@ int main(int argc, char **argv) {
 
     read_sysmodule_summary();
     scan_videos();
+    char seen_state[sizeof(g_sys_state)];
+    copy_str(seen_state, sizeof(seen_state), g_sys_state);
     uint64_t free_mb  = get_free_mb();
     uint64_t total_mb = get_total_mb();
     uint64_t tick     = 0;
@@ -1551,8 +1579,8 @@ int main(int argc, char **argv) {
                         g_confirm_delete = true;
                     }
                 }
-                if (kDown & HidNpadButton_Y) {
-                    scan_videos();
+                if ((kDown & HidNpadButton_Y) && !g_confirm_delete) {
+                    rescan_videos(&vid_sel, &scroll_row);
                     free_mb = get_free_mb();
                     show_toast(T("Lista de vídeos atualizada", "Video list refreshed"));
                 }
@@ -1601,6 +1629,12 @@ int main(int argc, char **argv) {
         if ((tick % 90) == 0) {
             read_sysmodule_summary();
             free_mb = get_free_mb();
+            // A recording just started or ended: show it without asking the user to refresh
+            // (never while the delete question is open, so it keeps pointing at the same video)
+            if (!g_confirm_delete && strcmp(g_sys_state, seen_state) != 0) {
+                copy_str(seen_state, sizeof(seen_state), g_sys_state);
+                rescan_videos(&vid_sel, &scroll_row);
+            }
         }
 
         // Render frame
