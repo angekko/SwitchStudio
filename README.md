@@ -4,12 +4,12 @@
 
 # SwitchStudio
 
-**Standalone 720p30 Gameplay Recorder, Broadcast USB Microphone Studio & Direct Live Streamer for Nintendo Switch (Atmosphère CFW)**
+**Standalone 720p30 / 720p60 Gameplay Recorder, Broadcast USB Microphone Studio & Direct Live Streamer for Nintendo Switch (Atmosphère CFW)**
 
 **Zero PC · Zero Capture Card · Zero OBS**
 
 [![Build SwitchStudio](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml/badge.svg)](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml)
-![Version](https://img.shields.io/badge/version-v3.2.1%20%2F%20sys--studio%20v1.4.1-00d8ff?style=flat)
+![Version](https://img.shields.io/badge/version-v3.3.1%20%2F%20sys--studio%20v1.5.1-00d8ff?style=flat)
 ![Platform](https://img.shields.io/badge/platform-Nintendo%20Switch%20(Atmosph%C3%A8re)-e60012?style=flat)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green?style=flat)
 
@@ -23,7 +23,7 @@
 
 **SwitchStudio** turns your Nintendo Switch (with Atmosphère CFW) into a **100% standalone recording studio and live-streaming console**.
 
-Record hours of 720p30 gameplay with dual-track audio straight to your microSD card, OR broadcast live directly from your Switch over Wi-Fi to **YouTube, Twitch, Kick, or any Custom RTMP/RTMPS server** — with or without a microphone, **without ever touching a PC or capture card**.
+Record hours of 720p gameplay at 30 or 60 fps with dual-track audio straight to your microSD card, OR broadcast live directly from your Switch over Wi-Fi to **YouTube, Twitch, Kick, or any Custom RTMP/RTMPS server** — with or without a microphone, **without ever touching a PC or capture card**.
 
 ## Screenshots from a Nintendo Switch OLED
 
@@ -45,8 +45,8 @@ Record hours of 720p30 gameplay with dual-track audio straight to your microSD c
 | **Game-Only OR Game + Voice Live** | Works seamlessly with **game audio only** (no mic required!) or mixed with your USB / 3.5mm headset microphone. |
 | **Universal USB Headset 24-bit Mic MITM** | Surgical `usb:hs` MITM unlocks the microphone of **any UAC1 USB headset** (wireless dongles & wired headsets) while keeping game audio 100% native on the headset speakers. |
 | **Broadcast Voice DSP** | Real-time **80 Hz high-pass pop filter**, hysteresis **Noise Gate**, **3.5:1 vocal compressor**, **Auto-Ducking** (lowers game volume while you talk), and soft limiter. |
-| **Zero-Gap 720p30 Dual-Track MKV Recorder** | Asynchronous 1 MiB RAM ring buffer writes gapless `720p30 H.264 + 48 kHz PCM` recordings straight to `/videos/SwitchStudio/*.mkv` with **Track 1 (Game+Voice Stereo)** and **Track 2 (Isolated Voice Mono)** + FAT32 auto-split + Highlight bookmarks. |
-| **Built-in OLED Companion App & Video Player** | 60 FPS GPU-accelerated UI (`SDL2` + native Switch font), live voice oscilloscope & VU meter, 3-second DSP voice monitor, touchscreen + controller navigation, and built-in **720p30 MKV player** with instant audio-track switching (`X`) and highlight jumping (`ZL`/`ZR`). |
+| **Zero-Gap 720p Dual-Track MKV Recorder (30 or 60 fps)** | Asynchronous RAM ring buffer (1 MiB, 3.5 MiB at 60 fps) writes gapless `720p H.264 + 48 kHz PCM` recordings straight to `/videos/SwitchStudio/*.mkv` with **Track 1 (Game+Voice Stereo)** and **Track 2 (Isolated Voice Mono)** + FAT32 auto-split + Highlight bookmarks. |
+| **Built-in OLED Companion App & Video Player** | 60 FPS GPU-accelerated UI (`SDL2` + native Switch font), live voice oscilloscope & VU meter, 3-second DSP voice monitor, touchscreen + controller navigation, and built-in **720p MKV player (30 and 60 fps)** with instant audio-track switching (`X`) and highlight jumping (`ZL`/`ZR`). |
 | **Auto Bilingual UI (EN / PT-BR)** | Automatically matches your Nintendo Switch system language (Portuguese or English) with instant live switching in Settings. |
 | **RAM-Only Stream Key Security** | Stream keys are transferred strictly over local IPC (`ss:live`) in RAM, **never written to the microSD card**, and zeroed immediately on clear or reboot. |
 
@@ -54,7 +54,7 @@ Record hours of 720p30 gameplay with dual-track audio straight to your microSD c
 
 ## Installation (30 Seconds)
 
-1. Download the latest **`SwitchStudio-v3.2.1.zip`** from the [Releases](https://github.com/angekko/SwitchStudio/releases) page.
+1. Download the latest **`SwitchStudio-v3.3.1.zip`** from the [Releases](https://github.com/angekko/SwitchStudio/releases) page.
 2. Extract the archive straight onto the **root of your microSD card**:
    ```text
    sdmc:/
@@ -93,11 +93,22 @@ Record hours of 720p30 gameplay with dual-track audio straight to your microSD c
 ### 2. Local MKV Recording & Highlights
 | In-Game Shortcut | Action |
 |---|---|
-| **`L + R + Up`** *(or double-tap Capture)* | Start / Stop 720p30 Dual-Track MKV recording |
+| **`L + R + Up`** *(or double-tap Capture)* | Start / Stop 720p Dual-Track MKV recording |
 | **`L + R + Right`** *(or single-tap Capture while recording)* | Bookmark Highlight timestamp (`*_highlights.txt`) |
 | **`L + R + Down` (hold 1.5s)** | Start / Stop armed Live Stream |
 
-Recordings are saved to `sdmc:/videos/SwitchStudio/rec_YYYYMMDD_HHMMSS.mkv` (~48 MB/min dual-track, ~1.41 GB per 30 min) and can be watched directly inside the **Videos** tab!
+Recordings are saved to `sdmc:/videos/SwitchStudio/rec_YYYYMMDD_HHMMSS.mkv` (~48 MB/min dual-track at 30 fps, ~70 MB/min at 60 fps) and can be watched directly inside the **Videos** tab!
+
+### 3. 60 fps (optional)
+1. In the **Studio** tab, set **Frames per Second** to **60 fps**.
+2. **Reboot the console.** The system only reads this choice when it starts. To go back, choose **30 fps** and reboot.
+
+Good to know:
+* It changes the system's own recorder, so it also applies to the Capture button: clips get shorter than 30 s and the Album shows twice their length.
+* Demanding games may run a little slower. Games that run at 30 fps gain nothing.
+* A live at 60 fps needs about 10 Mb/s of upload. Twitch recommends up to 6 Mb/s, so 30 fps is safer there. Live at 60 fps has not been tested on a console yet.
+* The app edits only three lines of `/atmosphere/config/system_settings.ini` (and of `cfw_system_settings.ini`, if your pack has it) and keeps the original in `/config/switchstudio/`.
+* The **System** tab shows the frame rate and the lost frames of the last session. Details are in `/config/switchstudio/capture_report.log`.
 
 ---
 
@@ -113,9 +124,9 @@ Recordings are saved to `sdmc:/videos/SwitchStudio/rec_YYYYMMDD_HHMMSS.mkv` (~48
 
 SwitchStudio was engineered from day one to be **lightweight, non-intrusive, and crash-safe**:
 
-* **Tiny Footprint (~2.8 MiB total static RAM, Core 3 only):** Runs entirely on Horizon OS's background core (`Core 3`) so games keep 100% of Cores 0–2.
+* **Tiny Footprint (~2.8 MiB total static RAM, plus 4 MiB at 60 fps when the console has it to spare; Core 3 only):** Runs entirely on Horizon OS's background core (`Core 3`) so games keep 100% of Cores 0–2.
 * **Hardware Video Passthrough + Fast AAC:** Streams the Switch's native `grc:d` H.264 hardware encoder output byte-for-byte (zero video transcoding!) while encoding mixed stereo audio to **AAC-LC 48 kHz 128 kbps** via `vo-aacenc` in `< 1 ms` per 21.3 ms audio block (~4.5% CPU budget).
-* **1 MiB Audio-Priority Ring Buffer:** Reserves 64 KiB strictly for audio packets during Wi-Fi spikes + 45-second loading-screen resilience (`TCP_NODELAY`, 128 KiB socket send buffer, 8 KiB RTMP chunks).
+* **Audio-Priority Ring Buffer (1 MiB, 2 MiB at 60 fps):** Reserves 64 KiB strictly for audio packets during Wi-Fi spikes + 45-second loading-screen resilience (`TCP_NODELAY`, 128 KiB socket send buffer, 8 KiB RTMP chunks).
 * **Dead-Man's Switch (Bootloop Protection):** `sys-studio` writes a `boot_pending.flag` on startup and clears it once stable (~3s). If a boot ever fails before stabilization, the next boot automatically enters **Safe Mode** and clears `mitm.lst` so your console can never bootloop.
 * **Zero Fatal Aborts:** Audited at every build via CI (`aarch64-none-elf-nm`) to guarantee **zero `fatalThrow` and zero `diagAbort`** calls in `sys-studio`.
 * **Surgical `usb:hs` MITM:** Never modifies `QueryAvailableInterfaces` array lengths (preventing Horizon OS `audio` crashes) and never blocks USB speakers/DACs — only releases USB headset microphone IN interfaces so SwitchStudio can capture 24-bit/16-bit isochronous voice cleanly.

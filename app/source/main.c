@@ -12,6 +12,7 @@
 #include <switch.h>
 
 #include "audio_out.h"
+#include "fps_setting.h"
 #include "gallery.h"
 #include "i18n.h"
 #include "live_control.h"
@@ -19,10 +20,11 @@
 #include "mic_capture.h"
 #include "stop_reason.h"
 #include "studio_config.h"
+#include "system_fps.h"
 #include "ui_gfx.h"
 #include "video_player.h"
 
-#define APP_VER_STR "3.2.1"
+#define APP_VER_STR "3.3.1"
 
 bool g_lang_pt     = true;
 bool g_sys_lang_pt = true;
@@ -57,6 +59,7 @@ typedef enum {
 typedef enum {
     OPT_CAP_2X = 0,
     OPT_COMBO,
+    OPT_FPS,
     OPT_MIC_EN,
     OPT_USB_UNIV,
     OPT_MIC_GAIN,
@@ -69,6 +72,11 @@ typedef enum {
     OPT_LANG,
     OPT_COUNT
 } MenuOption;
+
+// Rows of the settings card: 13 rows between the title and the bottom edge
+#define OPT_ROW_Y 137
+#define OPT_ROW_STEP 39
+#define OPT_ROW_H 37
 
 typedef enum {
     VTEST_IDLE = 0,
@@ -86,6 +94,7 @@ typedef struct {
     int          audio_tracks;
     int          width;
     int          height;
+    int          fps;
     SDL_Texture *thumb;
 } VideoEntry;
 
@@ -117,8 +126,23 @@ static char g_sys_uptime[32] = "-";
 static char g_sys_mitm[128]  = "";
 static char g_sys_mic[128]   = "";
 static char g_sys_stop[96]   = "";
+static unsigned g_cap_fps100, g_cap_frames, g_cap_lost; // Last recording, measured by sys-studio
+
+static int g_fps_now   = 30; // What the console is using since it started
+static int g_fps_saved = 30; // What it will use after the next start
 static char g_xray_lines[18][112];
 static int  g_xray_count = 0;
+
+static void read_fps_setting(void) {
+    uint32_t v = 0;
+    u64 size   = 0;
+    if (R_SUCCEEDED(setsysInitialize())) {
+        if (R_FAILED(setsysGetSettingsItemValue(SYSFPS_SECTION, SYSFPS_KEY_FPS, &v, sizeof(v), &size)) || size != sizeof(v)) v = 0;
+        setsysExit();
+    }
+    g_fps_now   = v == 60 ? 60 : 30;
+    g_fps_saved = fps_setting_saved();
+}
 
 // ---------------------------------------------------------------------------
 // Utility helpers
@@ -314,6 +338,7 @@ static void lazy_probe_one_thumbnail(int start_idx) {
         g_videos[i].audio_tracks = info.audio_tracks;
         g_videos[i].width        = info.width;
         g_videos[i].height       = info.height;
+        g_videos[i].fps          = info.fps;
         g_videos[i].thumb        = info.thumb;
     }
 }
@@ -353,6 +378,7 @@ static void read_sysmodule_summary(void) {
     g_sys_mitm[0] = '\0';
     g_sys_mic[0]  = '\0';
     g_sys_stop[0] = '\0';
+    g_cap_fps100 = g_cap_frames = g_cap_lost = 0;
 
     FILE *f = fopen(STUDIO_LOG_PATH, "r");
     if (!f) return;
@@ -372,6 +398,13 @@ static void read_sysmodule_summary(void) {
             copy_str(g_sys_mic, sizeof(g_sys_mic), line + 11);
         } else if (strncmp(line, "last_stop_reason=", 17) == 0) {
             copy_str(g_sys_stop, sizeof(g_sys_stop), line + 17);
+        } else {
+            unsigned a = 0, b = 0, n = 0, lost = 0, big = 0, skip = 0;
+            if (sscanf(line, "last_capture: fps=%u.%u frames=%u lost=%u too_big=%u skipped=%u", &a, &b, &n, &lost, &big, &skip) == 6) {
+                g_cap_fps100 = a * 100 + b;
+                g_cap_frames = n;
+                g_cap_lost   = lost + skip;
+            }
         }
     }
     fclose(f);
@@ -446,6 +479,20 @@ static void adjust_option(int sel, int delta) {
         case OPT_COMBO:
             g_cfg.combo_preset = (StudioComboPreset)(((int)g_cfg.combo_preset + delta + STUDIO_COMBO_COUNT) % STUDIO_COMBO_COUNT);
             break;
+        case OPT_FPS: {
+            static uint64_t last_ms;
+            uint64_t now = SDL_GetTicks64();
+            if (now - last_ms < 400) return; // Holding the button must not rewrite the card again and again
+            bool sixty = g_fps_saved != 60;
+            bool ok = fps_setting_write(sixty);
+            g_fps_saved = fps_setting_saved();
+            last_ms = SDL_GetTicks64();
+            if (!ok)                             show_toast(T("Não consegui salvar no microSD. Tente de novo.", "Could not save to the microSD. Try again."));
+            else if (g_fps_saved == g_fps_now)   show_toast(g_fps_now == 60 ? T("Continua em 60 fps", "Staying at 60 fps") : T("Continua em 30 fps", "Staying at 30 fps"));
+            else                                 show_toast(sixty ? T("60 fps salvo. Reinicie o console para valer.", "60 fps saved. Reboot the console to apply.")
+                                                                  : T("30 fps salvo. Reinicie o console para valer.", "30 fps saved. Reboot the console to apply."));
+            return;
+        }
         case OPT_MIC_EN:
             g_cfg.mic_enabled = !g_cfg.mic_enabled;
             break;
@@ -854,7 +901,7 @@ static void render_tab_studio(int sel, bool mic_ok, int32_t vu_peak_hold, uint64
     ui_text_right(&g_ui, FONT_SM, 462, 556, COL_AMBER, T("L+R+Dir  ou  Capture 1x", "L+R+Right  or  Capture 1x"));
 
     // Capacity estimate bar
-    uint64_t mb_per_min = g_cfg.dual_audio_track ? 48ULL : 42ULL;
+    uint64_t mb_per_min = (g_cfg.dual_audio_track ? 48ULL : 42ULL) + (g_fps_now == 60 ? 21ULL : 0ULL);
     uint64_t est_min = (free_mb > 200) ? ((free_mb - 200) / mb_per_min) : 0;
     double gb_30m = (double)(mb_per_min * 30ULL) / 1024.0;
     char cap_txt[80];
@@ -885,6 +932,7 @@ static void render_tab_studio(int sel, bool mic_ok, int32_t vu_peak_hold, uint64
     const char *titles[OPT_COUNT] = {
         T("Gatilho Capture 2x",        "Double-Tap Capture Trigger"),
         T("Combo Silencioso",          "Silent Button Combo"),
+        T("Quadros por Segundo",       "Frames per Second"),
         T("Gravar Microfone",          "Record Microphone"),
         T("Headset USB Universal",     "Universal USB Headset Mic"),
         T("Ganho do Microfone",        "Microphone Gain"),
@@ -899,6 +947,11 @@ static void render_tab_studio(int sel, bool mic_ok, int32_t vu_peak_hold, uint64
     const char *subs[OPT_COUNT] = {
         T("Toque duplo rápido no botão Capture para iniciar/parar",    "Quick double-tap Capture button to start/stop recording"),
         T("Atalho sem tirar screenshot na galeria do Switch",          "Clean shortcut without taking a Switch screenshot"),
+        g_fps_saved != g_fps_now
+            ? (g_fps_saved == 60 ? T("Reinicie o console para passar a 60 fps", "Reboot the console to switch to 60 fps")
+                                 : T("Reinicie o console para voltar a 30 fps", "Reboot the console to go back to 30 fps"))
+            : (g_fps_now == 60   ? T("Gravação e live a 60 • jogos pesados podem ficar mais lentos", "Recording and live at 60 • heavy games may run slower")
+                                 : T("60 deixa a gravação e a live mais fluidas • pede reinício",    "60 makes recording and live smoother • needs a reboot")),
         T("Captura voz (USB/P2) • Desligue para gravar/live só jogo",  "Capture voice (USB/3.5mm) • Turn OFF for game-only"),
         T("Libera mic de qualquer headset USB UAC1 (mantém som)",      "Auto-unlocks any UAC1 USB headset mic (keeps speaker)"),
         T("Amplificação da sua voz na mixagem (recomendado 100–140%)", "Voice boost in mix (recommended 100–140%)"),
@@ -912,10 +965,10 @@ static void render_tab_studio(int sel, bool mic_ok, int32_t vu_peak_hold, uint64
     };
 
     for (int i = 0; i < OPT_COUNT; i++) {
-        int ry = 138 + i * 42;
+        int ry = OPT_ROW_Y + i * OPT_ROW_STEP;
         int rx = 514;
         int rw = 726;
-        int rh = 39;
+        int rh = OPT_ROW_H;
         bool foc = (i == sel);
 
         if (foc) {
@@ -926,8 +979,8 @@ static void render_tab_studio(int sel, bool mic_ok, int32_t vu_peak_hold, uint64
             ui_fill_rrect(&g_ui, rx, ry, rw, rh, 8, (UiColor){ 17, 23, 36, 255 });
         }
 
-        ui_text_mid(&g_ui, FONT_SM, rx + 16, ry + 12, foc ? COL_WHITE : COL_TEXT, titles[i]);
-        ui_text_clipped_mid(&g_ui, FONT_XS, rx + 16, ry + 29, 412, COL_DIM, subs[i]);
+        ui_text_mid(&g_ui, FONT_SM, rx + 16, ry + 11, foc ? COL_WHITE : COL_TEXT, titles[i]);
+        ui_text_clipped_mid(&g_ui, FONT_XS, rx + 16, ry + 27, 412, (i == OPT_FPS && g_fps_saved != g_fps_now) ? COL_AMBER : COL_DIM, subs[i]);
 
         int right_edge = rx + rw - 16;
 
@@ -945,10 +998,12 @@ static void render_tab_studio(int sel, bool mic_ok, int32_t vu_peak_hold, uint64
             ui_text_mid_right(&g_ui, FONT_SM, right_edge - 62, ry + rh / 2, on ? COL_CYAN : COL_DIM,
                               on ? T("LIGADO", "ON") : T("DESLIGADO", "OFF"));
             ui_draw_toggle(&g_ui, right_edge - 50, ry + (rh - 26) / 2, on, foc);
-        } else if (i == OPT_COMBO || i == OPT_LANG) {
+        } else if (i == OPT_COMBO || i == OPT_LANG || i == OPT_FPS) {
             char cbuf[48];
             if (i == OPT_COMBO) {
                 snprintf(cbuf, sizeof(cbuf), "<   %s   >", studio_combo_name(g_cfg.combo_preset));
+            } else if (i == OPT_FPS) {
+                snprintf(cbuf, sizeof(cbuf), "<   %d fps   >", g_fps_saved);
             } else {
                 const char *lname = (g_cfg.lang_mode == STUDIO_LANG_PT) ? "Português"
                                   : ((g_cfg.lang_mode == STUDIO_LANG_EN) ? "English"
@@ -1094,8 +1149,9 @@ static void render_tab_videos(int vid_sel, int scroll_row) {
         ui_text_clipped(&g_ui, FONT_MD, cx + 14, cy + 193, card_w - 28, foc ? COL_WHITE : COL_TEXT, g_videos[i].pretty_title);
 
         char mline[64];
-        snprintf(mline, sizeof(mline), "%.1f MB  •  720p30  •  %s",
+        snprintf(mline, sizeof(mline), "%.1f MB  •  720p%s  •  %s",
                  (double)g_videos[i].size_bytes / (1024.0 * 1024.0),
+                 g_videos[i].fps == 60 ? "60" : (g_videos[i].fps == 30 ? "30" : ""),
                  g_videos[i].name);
         ui_text_clipped(&g_ui, FONT_XS, cx + 14, cy + 219, card_w - 28, COL_MUTED, mline);
     }
@@ -1150,15 +1206,22 @@ static void render_tab_system(void) {
     ui_text_clipped(&g_ui, FONT_MD, lx + 16, y + 14, 524, g_sys_found ? COL_GREEN : COL_AMBER, sline);
 
     snprintf(sline, sizeof(sline), T("Última parada: %s", "Last stop: %s"), g_sys_stop[0] ? stop_reason_text(g_sys_stop, g_lang_pt) : "-");
-    ui_text_clipped(&g_ui, FONT_SM, lx + 16, y + 48, 524, COL_TEXT, sline);
+    ui_text_clipped(&g_ui, FONT_SM, lx + 16, y + 43, 524, COL_TEXT, sline);
 
-    ui_text(&g_ui, FONT_XS, lx + 16, y + 82, COL_CYAN, T("USB:HS MITM (Headsets USB Universais):", "USB:HS MITM (Universal USB Headsets):"));
-    ui_text_clipped(&g_ui, FONT_XS, lx + 16, y + 100, 524, COL_MUTED, g_sys_mitm[0] ? g_sys_mitm : T("(aguardando status.log)", "(waiting for status.log)"));
+    if (g_cap_frames) {
+        snprintf(sline, sizeof(sline), T("Última gravação ou live: %u,%02u fps  •  quadros perdidos: %u de %u",
+                                         "Last recording or live: %u.%02u fps  •  pictures lost: %u of %u"),
+                 g_cap_fps100 / 100, g_cap_fps100 % 100, g_cap_lost, g_cap_frames + g_cap_lost);
+        ui_text_clipped(&g_ui, FONT_SM, lx + 16, y + 65, 524, g_cap_lost * 100 > g_cap_frames ? COL_AMBER : COL_GREEN, sline);
+    }
 
-    ui_text(&g_ui, FONT_XS, lx + 16, y + 132, COL_CYAN, T("Telemetria de Microfone:", "Microphone Telemetry:"));
+    ui_text(&g_ui, FONT_XS, lx + 16, y + 92, COL_CYAN, T("USB:HS MITM (Headsets USB Universais):", "USB:HS MITM (Universal USB Headsets):"));
+    ui_text_clipped(&g_ui, FONT_XS, lx + 16, y + 108, 524, COL_MUTED, g_sys_mitm[0] ? g_sys_mitm : T("(aguardando status.log)", "(waiting for status.log)"));
+
+    ui_text(&g_ui, FONT_XS, lx + 16, y + 134, COL_CYAN, T("Telemetria de Microfone:", "Microphone Telemetry:"));
     ui_text_clipped(&g_ui, FONT_XS, lx + 16, y + 150, 524, COL_MUTED, g_sys_mic[0] ? g_sys_mic : T("(aguardando captura)", "(waiting for capture)"));
 
-    ui_text(&g_ui, FONT_XS, lx + 16, y + 176, COL_DIM, "Logs: /config/switchstudio/status.log");
+    ui_text(&g_ui, FONT_XS, lx + 16, y + 176, COL_DIM, "Logs: /config/switchstudio/status.log  •  capture_report.log");
 
     // Right card: Mic & USB X-Ray Log
     ui_draw_card(&g_ui, 640, 88, 616, 570, 16, false);
@@ -1309,6 +1372,8 @@ int main(int argc, char **argv) {
         studio_config_save(&g_cfg);
     }
     i18n_apply(g_cfg.lang_mode);
+    fps_setting_recover();
+    read_fps_setting();
 
     u64 my_aruid = appletGetAppletResourceUserId();
     bool mic_ok = mic_open(&g_mic, g_mic_pool, my_aruid) && mic_start(&g_mic);
@@ -1470,8 +1535,9 @@ int main(int argc, char **argv) {
             } else if (tab == TAB_STUDIO) {
                 if (nav_up) sel = (sel - 1 + OPT_COUNT) % OPT_COUNT;
                 if (nav_dn) sel = (sel + 1) % OPT_COUNT;
-                if (nav_lt) adjust_option(sel, -1);
-                if (nav_rt || (kDown & HidNpadButton_A)) adjust_option(sel, +1);
+                bool once = sel == OPT_FPS; // Rewrites a file: one press, one change
+                if (once ? (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) != 0 : nav_lt) adjust_option(sel, -1);
+                if ((once ? (kDown & (HidNpadButton_Right | HidNpadButton_StickLRight)) != 0 : nav_rt) || (kDown & HidNpadButton_A)) adjust_option(sel, +1);
 
                 if (kDown & HidNpadButton_X) {
                     mic_close(&g_mic);
@@ -1499,10 +1565,10 @@ int main(int argc, char **argv) {
                         blink_home_led_test();
                     }
                 }
-                // Setting rows touch + live slider drag (12 rows: y = 138 + i*42)
-                if (touching && tx >= 514 && tx < 1240 && ty >= 138 && ty < 138 + OPT_COUNT * 42) {
-                    int row = (ty - 138) / 42;
-                    if (row >= 0 && row < OPT_COUNT) {
+                // Setting rows touch + live slider drag (one row every OPT_ROW_STEP)
+                if (touching && tx >= 514 && tx < 1240 && ty >= OPT_ROW_Y && ty < OPT_ROW_Y + OPT_COUNT * OPT_ROW_STEP) {
+                    int row = (ty - OPT_ROW_Y) / OPT_ROW_STEP;
+                    if (row >= 0 && row < OPT_COUNT && (ty - OPT_ROW_Y) % OPT_ROW_STEP < OPT_ROW_H) {
                         sel = row;
                         bool is_slider = (row == OPT_MIC_GAIN || row == OPT_GAME_VOL ||
                                           row == OPT_NOISE_GATE || row == OPT_AUTO_DUCK);
@@ -1566,7 +1632,8 @@ int main(int argc, char **argv) {
                         snprintf(full, sizeof(full), "%s/%s", STUDIO_DIR_OUTPUT, g_videos[vid_sel].name);
                         g_player = video_player_open(g_ui.renderer, full,
                                                      g_videos[vid_sel].pretty_title,
-                                                     g_videos[vid_sel].size_bytes);
+                                                     g_videos[vid_sel].size_bytes,
+                                                     g_videos[vid_sel].fps);
                         if (!g_player) {
                             mic_ok = mic_open(&g_mic, g_mic_pool, appletGetAppletResourceUserId()) && mic_start(&g_mic);
                             show_toast(T("Não foi possível abrir este vídeo", "Failed to open this video"));
@@ -1644,7 +1711,7 @@ int main(int argc, char **argv) {
         if (tab == TAB_STUDIO) {
             render_tab_studio(sel, mic_ok, vu_peak_hold, free_mb, total_mb);
         } else if (tab == TAB_LIVE) {
-            live_tab_draw(&g_ui,mic_ok,&g_cfg,vu_peak_hold);
+            live_tab_draw(&g_ui, mic_ok, &g_cfg, vu_peak_hold, g_fps_now);
         } else if (tab == TAB_VIDEOS) {
             render_tab_videos(vid_sel, scroll_row);
         } else {

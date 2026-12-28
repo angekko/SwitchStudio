@@ -12,20 +12,32 @@
 
 #include <switch.h>
 
+#include "capture_stats.h"
 #include "grcd.h"
 #include "led.h"
 #include "live.h"
 #include "mic_capture.h"
 #include "mkv_muxer.h"
 #include "studio_config.h"
+#include "system_fps.h"
 #include "usbhs_mitm.h"
 
-#define STUDIO_VERSION "1.4.1"
+#define STUDIO_VERSION "1.5.1"
 #define STUDIO_BOOT_GUARD_PATH "sdmc:/config/switchstudio/boot_pending.flag"
 #define STUDIO_NO_MITM_PATH "sdmc:/config/switchstudio/no_usb_mitm.flag" // Create this empty file to rule out the USB MITM
+#ifndef STUDIO_FAT32_SPLIT_BYTES
 #define STUDIO_FAT32_SPLIT_BYTES (3900000000ULL) // ~3.63 GB safe auto-split below 4 GB FAT32 cap
-#define DISK_RING_SIZE (1024 * 1024)             // 1 MB async write / live ring (~1.3s stall immunity!)
+#endif
+#define DISK_RING_SIZE (1024 * 1024)             // 1 MB async write / live ring (about 1.4 s of video at 30 fps)
+#define BIG_MEM_KEEP_FREE (12ULL * 1024 * 1024)  // Never take memory the rest of the console could miss
+#define REPORT_MAX_BYTES (96 * 1024)             // capture_report.log restarts above this
 #define DISK_STALL_LIMIT_MS 5000ULL              // Extra wait when the ring is full (cheap cards pause for seconds)
+// The card is written in whole blocks that start on a block boundary of the file. With the system running from files
+// on the same card, every write holds its core until the card is ready, so many small ones starve the screen capture.
+// The console's driver simply repeats a write that waited more than 2 s for its turn, so a low priority is safe.
+#define DISK_BLOCK_BIG   (256 * 1024)            // With the larger buffer (60 fps)
+#define DISK_BLOCK_SMALL (128 * 1024)            // With the fixed 1 MB one
+#define DISK_BLOCK_WAIT_MS 2000ULL               // A quiet picture fills a block slowly: never keep data longer than this
 #define REC_FIRST_FRAME_TIMEOUT_MS 20000ULL      // Same limit the live path uses while waiting for the game
 
 // ---------------------------------------------------------------------------
@@ -49,6 +61,7 @@ void __libnx_initheap(void) {
 }
 
 static bool g_fs_ok   = false;
+static u32  g_sys_fps = 0, g_sys_bitrate = 0, g_sys_idr = 0; // What the console's recorder was told to use (0 = unknown)
 static bool g_hid_ok  = false;
 static bool g_hidsys_ok = false;
 
@@ -62,6 +75,10 @@ void __appInit(void) {
         if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw))) {
             hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
         }
+        u64 got = 0;
+        if (R_FAILED(setsysGetSettingsItemValue(SYSFPS_SECTION, SYSFPS_KEY_FPS, &g_sys_fps, sizeof(g_sys_fps), &got))) g_sys_fps = 0;
+        if (R_FAILED(setsysGetSettingsItemValue(SYSFPS_SECTION, SYSFPS_KEY_BITRATE, &g_sys_bitrate, sizeof(g_sys_bitrate), &got))) g_sys_bitrate = 0;
+        if (R_FAILED(setsysGetSettingsItemValue(SYSFPS_SECTION, SYSFPS_KEY_IDR, &g_sys_idr, sizeof(g_sys_idr), &got))) g_sys_idr = 0;
         setsysExit();
     }
 
@@ -85,15 +102,23 @@ void __appExit(void) {
 // ---------------------------------------------------------------------------
 // Static aligned DMA/IPC & Async Disk Ring (~700 KB BSS, ZERO runtime malloc!)
 // ---------------------------------------------------------------------------
-static alignas(0x1000) uint8_t g_video_buf[GRCD_VIDEO_BUF_SIZE];            // 224 KB
+static alignas(0x1000) uint8_t g_video_buf_small[GRCD_VIDEO_BUF_SIZE];      // 384 KB
 static alignas(0x1000) uint8_t g_audio_buf[GRCD_AUDIO_BUF_SIZE];            // 16 KB
 static alignas(0x1000) uint8_t g_mic_raw_pool[MIC_NUM_BUFS * MIC_BUF_BYTES];// 12 KB
 static uint8_t                 g_mkv_io_buf[MKV_WRITE_BUF_SIZE];            // 32 KB
-static uint8_t                 g_disk_ring[DISK_RING_SIZE];
+static alignas(0x1000) uint8_t g_disk_ring_small[DISK_RING_SIZE];
+// In use now. At 60 fps both move to extra memory when the console has plenty (see grow_buffers).
+static uint8_t                *g_video_buf = g_video_buf_small;
+static size_t                  g_video_buf_size = GRCD_VIDEO_BUF_SIZE;
+static uint8_t                *g_disk_ring = g_disk_ring_small;
+static size_t                  g_disk_ring_size = DISK_RING_SIZE;
+static uint32_t                g_big_mem = 0;   // Extra bytes in use (0 = none)
 _Static_assert(DISK_RING_SIZE==LIVE_BYTES,"Shared buffer must match");
 static _Atomic bool g_live;
 static bool g_capture_ok;
-static uint64_t g_live_start_ms, g_live_last_video_ms;
+static uint64_t g_live_start_ms;
+static uint64_t g_video_ms;     // Timeline of the last picture received, stored or not (under g_mkv_mutex)
+static uint64_t g_audio_end_ms; // Where the sound already stored or sent ends (under g_mkv_mutex)
 
 static int16_t g_mic_tmp_mono[1024];
 static int16_t g_mix_out_stereo[1024 * 2];
@@ -107,10 +132,17 @@ static FILE            *g_disk_fp = NULL;
 static size_t           g_disk_rd = 0;
 static size_t           g_disk_wr = 0;
 static bool             g_disk_writing = false;
+static bool             g_disk_background = true; // The write in flight waits for its turn behind everything else
 static volatile bool    g_disk_err = false;
 static volatile bool    g_disk_too_slow = false;
 static volatile size_t  g_disk_peak_fill = 0;
-static volatile uint32_t g_disk_flushes = 0;
+static volatile uint32_t g_disk_slow_max_ms = 0; // Longest single write to the card
+static bool              g_disk_drain = false;   // Closing the file: write what is left, block or not
+static u64               g_disk_busy_ticks = 0;  // Time spent inside writes...
+static u64               g_disk_busy_since = 0;  // ...and when the one in flight began (0 = none)
+static uint32_t          g_disk_writes = 0, g_disk_writes_20ms = 0, g_disk_writes_100ms = 0, g_disk_boosts = 0;
+static uint64_t          g_disk_bytes = 0;
+static uint32_t          g_holes_card = 0;       // Picture gaps with the card busy most of the time
 
 // Dynamic SPS/PPS captured if game emits them (fallback to Switch defaults)
 static uint8_t g_dyn_sps[64];
@@ -154,6 +186,8 @@ static volatile uint64_t g_last_activity_ms = 0;
 
 static volatile uint32_t g_video_drops = 0;
 static volatile uint32_t g_audio_errors = 0;
+static volatile uint32_t g_audio_lost = 0;       // Audio packets the recorder dropped because we were busy
+static CapStats          g_cap;                  // Written by the video thread under g_mkv_mutex
 static volatile uint32_t g_audio_gaps = 0;
 static volatile uint32_t g_audio_filled = 0;
 static volatile uint32_t g_mic_underruns = 0;
@@ -352,6 +386,75 @@ static void write_system_diag(FILE *f) {
     if (g_boot_modules[0]) fprintf(f, "boot_modules=%s\n", g_boot_modules);
 }
 
+static CapStats g_last_cap; // Finished recording, kept for the app
+static void write_capture_line(FILE *f, const CapStats *c) {
+    uint32_t fps = cap_stats_fps100(c);
+    uint64_t ms = c->active_us / 1000;
+    uint32_t peak = c->sec_bytes > c->peak_bps8 ? c->sec_bytes : c->peak_bps8;
+    fprintf(f, "last_capture: fps=%u.%02u frames=%u lost=%u too_big=%u skipped=%u holes=%u max_gap_ms=%u kbps=%u peak_kbps=%u max_frame=%u idr_every=%u\n",
+            (unsigned)(fps / 100), (unsigned)(fps % 100), (unsigned)c->frames, (unsigned)c->lost, (unsigned)c->too_big,
+            (unsigned)c->skipped, (unsigned)c->holes, (unsigned)c->max_gap_ms, ms ? (unsigned)(c->bytes * 8 / ms) : 0,
+            (unsigned)((uint64_t)peak * 8 / 1000), (unsigned)c->max_frame, (unsigned)c->max_idr_gap);
+}
+
+// Who uses our CPU core (3, shared with the whole system) while recording.
+static u64 g_session_tick0;
+enum { CPU_AUDIO, CPU_MIC, CPU_VIDEO, CPU_DISK, CPU_MAIN, CPU_COUNT };
+static Handle g_cpu_thread[CPU_COUNT];
+static u64    g_cpu_ticks[CPU_COUNT];   // At the start of the session, then what each one used
+static u64    g_cpu_session;            // Length of the session, 0 while it runs
+static int    g_idle_before_pct = -1;   // Room left on the core before recording
+static u64 thread_ticks(Handle h) {
+    u64 t = 0;
+    return h && R_SUCCEEDED(svcGetInfo(&t, InfoType_ThreadTickCount, h, (u64)-1)) ? t : 0;
+}
+static void cpu_mark(bool begin) {
+    for (int i = 0; i < CPU_COUNT; i++) {
+        u64 t = thread_ticks(g_cpu_thread[i]);
+        g_cpu_ticks[i] = begin ? t : t - g_cpu_ticks[i];
+    }
+    g_cpu_session = begin ? 0 : armGetSystemTick() - g_session_tick0;
+}
+static void write_core_line(FILE *f) {
+    unsigned p[CPU_COUNT];
+    for (int i = 0; i < CPU_COUNT; i++) p[i] = g_cpu_session ? (unsigned)(g_cpu_ticks[i] * 1000 / g_cpu_session) : 0; // 0.1%
+    fprintf(f, "core3: idle_before_pct=%d ours_permille: audio=%u mic=%u video=%u disk=%u main=%u\n", g_idle_before_pct,
+            p[CPU_AUDIO], p[CPU_MIC], p[CPU_VIDEO], p[CPU_DISK], p[CPU_MAIN]);
+}
+
+// One block per recording or live, so a single visit to the console answers every question about 60 fps.
+static void write_capture_report(bool was_live, int av_diff_ms, int idle_pct) {
+    if (!g_fs_ok) return;
+    struct stat st;
+    bool restart = stat(STUDIO_REPORT_PATH, &st) == 0 && st.st_size > REPORT_MAX_BYTES;
+    FILE *f = fopen(STUDIO_REPORT_PATH, restart ? "w" : "a");
+    if (!f) return;
+    const CapStats *c = &g_last_cap;
+    fprintf(f, "=== %s v%s hos=%u.%u.%u uptime_s=%llu ===\n", was_live ? "live" : g_last_file, STUDIO_VERSION,
+            HOSVER_MAJOR(hosversionGet()), HOSVER_MINOR(hosversionGet()), HOSVER_MICRO(hosversionGet()),
+            (unsigned long long)(now_ms() / 1000ULL));
+    fprintf(f, "console_setting: fps=%u bitrate=%u idr=%u\n", (unsigned)g_sys_fps, (unsigned)g_sys_bitrate, (unsigned)g_sys_idr);
+    write_capture_line(f, c);
+    fprintf(f, "intervals: d60=%u d30=%u holes=%u grouped=%u busy_max_us=%u busy_long=%u audio_lost=%u audio_gaps=%u audio_filled=%u av_end_diff_ms=%d\n",
+            (unsigned)c->d60, (unsigned)c->d30, (unsigned)c->holes, (unsigned)c->grouped, (unsigned)c->busy_max_us,
+            (unsigned)c->busy_long, (unsigned)g_audio_lost, (unsigned)g_audio_gaps, (unsigned)g_audio_filled, av_diff_ms);
+    fprintf(f, "card: ring_kb=%u peak_kb=%u slowest_write_ms=%u extra_mem_kb=%u core3_idle_pct=%d mic=%d stop=%s\n",
+            (unsigned)(g_disk_ring_size / 1024), (unsigned)(g_disk_peak_fill / 1024), (unsigned)g_disk_slow_max_ms,
+            (unsigned)(g_big_mem / 1024), idle_pct, g_rec_cfg.mic_enabled ? 1 : 0, g_last_stop_reason);
+    if (!was_live) {
+        uint64_t took = armTicksToNs(g_cpu_session) / 1000000ULL;
+        fprintf(f, "writes: n=%u avg_kb=%u busy_pct=%u over_20ms=%u over_100ms=%u boosts=%u holes_with_card_busy=%u/%u\n",
+                (unsigned)g_disk_writes, (unsigned)(g_disk_writes ? g_disk_bytes / g_disk_writes / 1024 : 0),
+                (unsigned)(took ? armTicksToNs(g_disk_busy_ticks) / 10000ULL / took : 0), (unsigned)g_disk_writes_20ms,
+                (unsigned)g_disk_writes_100ms, (unsigned)g_disk_boosts, (unsigned)g_holes_card, (unsigned)c->holes);
+    }
+    write_core_line(f);
+    if (was_live) yt_stats(f);
+    write_system_diag(f);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
 static void write_status_log(void) {
     if (!g_fs_ok) return;
     mkdir("sdmc:/config", 0777);
@@ -387,6 +490,9 @@ static void write_status_log(void) {
                 (unsigned)ms.last_denied_vid, (unsigned)ms.last_denied_pid, (unsigned)ms.last_denied_if);
     }
     fprintf(f, "sd_free_mb=%llu\n", (unsigned long long)free_mb);
+    fprintf(f, "capture_setting: fps=%u bitrate=%u idr=%u extra_mem_kb=%u\n",
+            (unsigned)g_sys_fps, (unsigned)g_sys_bitrate, (unsigned)g_sys_idr, (unsigned)(g_big_mem / 1024));
+    if (g_last_cap.frames) write_capture_line(f, &g_last_cap);
     fprintf(f, "triggers: capture_2x=%d (seen=%u) combo=%s (seen=%u)\n",
             g_cfg.trigger_capture_doubletap ? 1 : 0, (unsigned)g_cap_events_seen,
             studio_combo_name(g_cfg.combo_preset), (unsigned)g_combo_events_seen);
@@ -440,10 +546,65 @@ static const char *disk_fail_reason(void) {
     return g_disk_err ? "sd_write_error" : g_disk_too_slow ? "sd_too_slow" : "mkv_write_error";
 }
 
+// 60 fps doubles the picture count and raises the bit rate, so the same ring would absorb a much shorter
+// card or network pause. Takes 4 (or 2) MB once, only at 60 fps and only when the console has memory to
+// spare; otherwise the fixed buffers above keep working. Main thread, nothing recording.
+static void grow_buffers(void) {
+    static bool tried;
+    if (tried || g_sys_fps < 50) return;
+    u64 total = 0, used = 0, lim_h = 0;
+    if (R_FAILED(svcGetSystemInfo(&total, SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE, 2)) ||
+        R_FAILED(svcGetSystemInfo(&used, SystemInfoType_UsedPhysicalMemorySize, INVALID_HANDLE, 2)) || used > total) return;
+    u64 room = total - used;
+    if (R_SUCCEEDED(svcGetInfo(&lim_h, InfoType_ResourceLimit, INVALID_HANDLE, 0)) && lim_h != 0) {
+        s64 cur = 0, max = 0;
+        if (R_SUCCEEDED(svcGetResourceLimitCurrentValue(&cur, (Handle)lim_h, LimitableResource_Memory)) &&
+            R_SUCCEEDED(svcGetResourceLimitLimitValue(&max, (Handle)lim_h, LimitableResource_Memory)) && max >= cur &&
+            (u64)(max - cur) < room) room = (u64)(max - cur);
+        svcCloseHandle((Handle)lim_h);
+    }
+    tried = true;
+    for (u64 want = 4ULL << 20; want >= (2ULL << 20); want >>= 1) {
+        void *mem = NULL;
+        if (room < want + BIG_MEM_KEEP_FREE || R_FAILED(svcSetHeapSize(&mem, want)) || !mem) continue;
+        mutexLock(&g_disk_mutex);
+        g_video_buf      = (uint8_t *)mem;
+        g_video_buf_size = GRCD_VIDEO_BUF_MAX;
+        g_disk_ring      = g_video_buf + GRCD_VIDEO_BUF_MAX;
+        g_disk_ring_size = (size_t)want - GRCD_VIDEO_BUF_MAX;
+        g_disk_rd = g_disk_wr = 0;
+        mutexUnlock(&g_disk_mutex);
+        g_big_mem = (uint32_t)want;
+        yt_set_queue(g_disk_ring, want >= (4ULL << 20) ? 2 * LIVE_BYTES : LIVE_BYTES);
+        return;
+    }
+}
+
 static void request_auto_stop_create_failed(int err) {
     char why[64];
     snprintf(why, sizeof(why), "file_create_fail_0x%X_errno%d", (unsigned)fsdevGetLastResult(), err);
     request_auto_stop(why);
+}
+
+// Idle time of our CPU core, to see how much room is left while recording a game.
+static u64 g_idle_ticks0;
+static u64 core_idle_ticks(void) {
+    u64 t = 0;
+    return R_SUCCEEDED(svcGetInfo(&t, InfoType_IdleTickCount, INVALID_HANDLE, (u64)-1)) ? t : 0;
+}
+
+// Room left on the core between recordings: compares with 30 to 60 s ago. Main thread.
+static u64 g_calm_idle[2], g_calm_tick[2];
+static void calm_mark(void) {
+    g_calm_idle[0] = g_calm_idle[1]; g_calm_tick[0] = g_calm_tick[1];
+    g_calm_idle[1] = core_idle_ticks(); g_calm_tick[1] = armGetSystemTick();
+}
+static int calm_idle_pct(void) {
+    int from = g_calm_tick[0] ? 0 : 1;
+    u64 all = armGetSystemTick() - g_calm_tick[from];
+    if (!g_calm_tick[from] || !g_calm_idle[from] || armTicksToNs(all) < 1000000000ULL) return -1;
+    u64 pct = (core_idle_ticks() - g_calm_idle[from]) * 100 / all;
+    return pct > 100 ? 100 : (int)pct;
 }
 
 static void start_recording(const char *trigger_src) {
@@ -482,11 +643,17 @@ static void start_recording(const char *trigger_src) {
         return;
     }
 
+    mutexLock(&g_disk_mutex);
+    bool ring_idle = !g_disk_fp && !g_disk_writing;
+    mutexUnlock(&g_disk_mutex);
+    if (ring_idle) grow_buffers();
+
     if (live) {
         mutexLock(&g_disk_mutex);
         bool idle=!g_disk_fp && !g_disk_writing;
         mutexUnlock(&g_disk_mutex);
         bool has_any_audio = (g_rec_cfg.game_vol_pct > 0) || (g_rec_cfg.mic_enabled && g_rec_cfg.mic_gain_pct > 0);
+        yt_set_video_rate(g_sys_fps, g_sys_fps >= 50 ? (g_sys_bitrate ? g_sys_bitrate / 1000 : SYSFPS_60_KBPS) : 4450);
         if (!idle || !has_any_audio || !yt_start()) {
             if (!yt_busy() && yt_state()!=L_ERROR) yt_fail(41);
             if (g_hidsys_ok) studio_led_set(STUDIO_LED_ERROR,true);
@@ -494,7 +661,6 @@ static void start_recording(const char *trigger_src) {
             return;
         }
         g_live_start_ms=now_ms();
-        g_live_last_video_ms=0;
     }
     g_live=live;
     studio_mixer_init(&g_mixer);
@@ -508,11 +674,23 @@ static void start_recording(const char *trigger_src) {
     g_audio_anchor_ms    = 0;
     g_audio_written_frames = 0;
     g_disk_peak_fill     = 0;
-    g_disk_flushes       = 0;
+    g_disk_slow_max_ms   = 0;
+    g_disk_busy_ticks    = 0;
+    g_disk_writes = g_disk_writes_20ms = g_disk_writes_100ms = g_disk_boosts = 0;
+    g_disk_bytes         = 0;
+    g_holes_card         = 0;
+    g_audio_lost         = 0;
+    cap_stats_reset(&g_cap);
+    g_idle_before_pct = calm_idle_pct();
+    g_idle_ticks0 = core_idle_ticks();
+    g_session_tick0 = armGetSystemTick();
+    cpu_mark(true);
     g_mic_peak_session   = 0;
     g_session_highlights = 0;
     g_base_ts_us         = 0;
     g_pts_offset_ms      = 0;
+    g_video_ms           = 0;
+    g_audio_end_ms       = 0;
     g_last_raw_vts_us   = 0;
     g_request_auto_stop = false;
     g_auto_stop_why[0]  = '\0';
@@ -543,19 +721,29 @@ static void stop_recording(const char *reason, bool is_error) {
     svcSleepThread(120000000ULL); // 120 ms
 
     bool saved_file = false;
+    int av_diff_ms = 0;
+    u64 idle_ticks = core_idle_ticks() - g_idle_ticks0, all_ticks = armGetSystemTick() - g_session_tick0;
+    cpu_mark(false);
     mutexLock(&g_mkv_mutex);
     if (g_mkv.is_open) {
         g_last_vframes    = g_mkv.video_frames;
         g_last_apkts      = g_mkv.audio_packets;
-        g_last_duration_s = (double)(g_mkv.last_video_ts_ms + 33ULL) / 1000.0;
+        g_mkv.frame_ms    = cap_stats_step_ms(&g_cap);
+        g_last_duration_s = (double)(g_mkv.last_video_ts_ms + g_mkv.frame_ms) / 1000.0;
+        av_diff_ms        = (int)(g_mkv.last_audio_ts_ms + 21) - (int)(g_mkv.last_video_ts_ms + g_mkv.frame_ms);
         strncpy(g_last_file, g_cur_file, sizeof(g_last_file) - 1);
         g_last_file[sizeof(g_last_file) - 1] = '\0';
 
         mkv_close(&g_mkv);
         g_last_bytes      = g_mkv.bytes_written; // Read AFTER mkv_close flushes final bytes!
+        if (!is_error && (g_disk_err || g_disk_too_slow)) { // The card failed on the last bytes: never call that "saved"
+            reason   = disk_fail_reason();
+            is_error = true;
+        }
         g_total_recordings++;
         saved_file = true;
     }
+    g_last_cap = g_cap;
     g_dyn_sps_len = 0;
     g_dyn_pps_len = 0;
     g_live=false;
@@ -576,7 +764,11 @@ static void stop_recording(const char *reason, bool is_error) {
         svcSleepThread(10000000ULL);
     }
 
+    int idle_pct = g_idle_ticks0 && all_ticks ? (int)(idle_ticks * 100 / all_ticks) : -1;
+    if (g_last_cap.frames) write_capture_report(was_live, av_diff_ms, idle_pct > 100 ? 100 : idle_pct);
     write_status_log();
+    memset(g_calm_tick, 0, sizeof(g_calm_tick)); // The recording itself is not "before the recording"
+    calm_mark();
 }
 
 static uint64_t g_led_restore_at_ms = 0;
@@ -633,11 +825,15 @@ static void record_highlight_marker(const char *src) {
 // Async Non-Blocking microSD Disk Queue & Writer Thread (Core 3, priority 50)
 // Guarantees audio/mic/video capture NEVER stall waiting for microSD I/O!
 // ---------------------------------------------------------------------------
+static size_t disk_block_size(void) { return g_disk_ring_size > DISK_RING_SIZE ? DISK_BLOCK_BIG : DISK_BLOCK_SMALL; }
+
 static void disk_queue_attach(FILE *fp) {
+    long at = ftell(fp); // The header is already there: start at the same place of the block, so boundaries match
     mutexLock(&g_disk_mutex);
     g_disk_fp      = fp;
-    g_disk_rd      = 0;
-    g_disk_wr      = 0;
+    g_disk_rd      = at > 0 ? (size_t)at % disk_block_size() : 0;
+    g_disk_wr      = g_disk_rd;
+    g_disk_drain   = false;
     g_disk_writing = false;
     g_disk_err     = false;
     g_disk_too_slow = false;
@@ -659,8 +855,8 @@ static bool disk_queue_write(void *ctx, const void *data, size_t len) {
         }
         size_t used = (g_disk_wr >= g_disk_rd)
                           ? (g_disk_wr - g_disk_rd)
-                          : (DISK_RING_SIZE - g_disk_rd + g_disk_wr);
-        size_t free_sp = (DISK_RING_SIZE - 1) - used;
+                          : (g_disk_ring_size - g_disk_rd + g_disk_wr);
+        size_t free_sp = (g_disk_ring_size - 1) - used;
         if (free_sp == 0) {
             mutexUnlock(&g_disk_mutex);
             eventFire(&g_disk_wake);
@@ -676,13 +872,13 @@ static bool disk_queue_write(void *ctx, const void *data, size_t len) {
         full_since_ms = 0;
 
         size_t chunk = (rem < free_sp) ? rem : free_sp;
-        size_t first = DISK_RING_SIZE - g_disk_wr;
+        size_t first = g_disk_ring_size - g_disk_wr;
         if (first > chunk) first = chunk;
         memcpy(g_disk_ring + g_disk_wr, src, first);
         if (chunk > first) {
             memcpy(g_disk_ring, src + first, chunk - first);
         }
-        g_disk_wr = (g_disk_wr + chunk) % DISK_RING_SIZE;
+        g_disk_wr = (g_disk_wr + chunk) % g_disk_ring_size;
 
         size_t new_used = used + chunk;
         if (new_used > g_disk_peak_fill) g_disk_peak_fill = new_used;
@@ -695,11 +891,34 @@ static bool disk_queue_write(void *ctx, const void *data, size_t len) {
     return true;
 }
 
+// Time spent writing to the card so far, the write in flight included.
+static u64 disk_busy_ticks(void) {
+    mutexLock(&g_disk_mutex);
+    u64 t = g_disk_busy_ticks + (g_disk_busy_since ? armGetSystemTick() - g_disk_busy_since : 0);
+    mutexUnlock(&g_disk_mutex);
+    return t;
+}
+
+// Room a picture may use without touching the part reserved for audio.
+static size_t disk_queue_video_room(void) {
+    mutexLock(&g_disk_mutex);
+    size_t used = (g_disk_wr >= g_disk_rd) ? (g_disk_wr - g_disk_rd) : (g_disk_ring_size - g_disk_rd + g_disk_wr);
+    mutexUnlock(&g_disk_mutex);
+    size_t cap = g_disk_ring_size - 1 - g_disk_ring_size / 8; // The last 1/8 belongs to the sound
+    return used < cap ? cap - used : 0;
+}
+
 static void disk_queue_flush_sync(void *ctx) {
     (void)ctx;
+    mutexLock(&g_disk_mutex);
+    g_disk_drain = true;
+    mutexUnlock(&g_disk_mutex);
     eventFire(&g_disk_wake);
-    for (int i = 0; i < 2500; i++) { // Up to 5 seconds to drain <=384 KB to SD
+    size_t last_rd = (size_t)-1;
+    for (int i = 0; i < 2500; i++) { // Up to 5 seconds without any progress
         mutexLock(&g_disk_mutex);
+        if (g_disk_rd != last_rd || (g_disk_writing && g_disk_background)) i = 0; // That one gets its turn: what follows is quick
+        last_rd = g_disk_rd;
         bool done = (g_disk_rd == g_disk_wr && !g_disk_writing) || g_disk_err || !g_disk_fp;
         if (done) {
             g_disk_fp = NULL;
@@ -714,6 +933,7 @@ static void disk_queue_flush_sync(void *ctx) {
     // Closing the FILE while the disk thread still uses it would corrupt memory.
     mutexLock(&g_disk_mutex);
     g_disk_fp = NULL;
+    g_disk_too_slow = true;
     while (g_disk_writing) {
         mutexUnlock(&g_disk_mutex);
         svcSleepThread(2000000ULL);
@@ -724,40 +944,77 @@ static void disk_queue_flush_sync(void *ctx) {
 
 static void disk_thread_func(void *arg) {
     (void)arg;
-    size_t bytes_since_flush = 0;
+    uint64_t waiting_since_ms = 0; // Data in the ring, but not a whole block yet
+    bool behind = false;
+    fsSetPriority(FsPriority_Background);
 
     while (g_running) {
         mutexLock(&g_disk_mutex);
         size_t used = (g_disk_wr >= g_disk_rd)
                           ? (g_disk_wr - g_disk_rd)
-                          : (DISK_RING_SIZE - g_disk_rd + g_disk_wr);
+                          : (g_disk_ring_size - g_disk_rd + g_disk_wr);
         FILE *fp = g_disk_fp;
         if (used == 0 || !fp || g_disk_err) {
+            waiting_since_ms = 0;
+            if (behind) { // The next file starts without a hurry
+                behind = false;
+                fsSetPriority(FsPriority_Background);
+            }
             mutexUnlock(&g_disk_mutex);
-            eventWait(&g_disk_wake, 25000000ULL);
+            eventWait(&g_disk_wake, 100000000ULL);
             continue;
         }
 
-        size_t cur_rd = g_disk_rd;
-        size_t contig = (g_disk_wr > cur_rd) ? (g_disk_wr - cur_rd) : (DISK_RING_SIZE - cur_rd);
-        if (contig > 65536U) contig = 65536U; // 64 KB aligned sequential chunks
+        size_t cur_rd = g_disk_rd, block = disk_block_size();
+        size_t contig = block - cur_rd % block; // The ring holds whole blocks, so this never crosses its end
+        if (used < contig) {
+            uint64_t t = now_ms();
+            if (!waiting_since_ms) waiting_since_ms = t;
+            contig = used;
+            if (!g_disk_drain) {
+                contig -= (cur_rd + used) % 4096 < used ? (cur_rd + used) % 4096 : used; // Whole sectors only
+                if (contig == 0 || t - waiting_since_ms < DISK_BLOCK_WAIT_MS) {
+                    mutexUnlock(&g_disk_mutex);
+                    eventWait(&g_disk_wake, 100000000ULL);
+                    continue;
+                }
+            }
+        }
+        waiting_since_ms = 0;
+
+        // The system serves these writes after everything else, so a pause of the card does not stop the capture.
+        // If that leaves us too far behind, or the file is closing, take the normal turn until it is solved.
+        if (!behind && (g_disk_drain || used > g_disk_ring_size / 3)) {
+            behind = true;
+            if (!g_disk_drain) g_disk_boosts++;
+            fsSetPriority(FsPriority_Normal);
+        } else if (behind && !g_disk_drain && used < g_disk_ring_size / 6 + block) {
+            behind = false;
+            fsSetPriority(FsPriority_Background);
+        }
         g_disk_writing = true;
+        g_disk_background = !behind;
+        u64 w0 = armGetSystemTick();
+        g_disk_busy_since = w0;
         mutexUnlock(&g_disk_mutex);
 
         // Perform blocking SD card write with ZERO mutexes held!
         size_t written = fwrite(g_disk_ring + cur_rd, 1, contig, fp);
-        bytes_since_flush += written;
-        if (bytes_since_flush >= (512 * 1024)) {
-            fflush(fp);
-            bytes_since_flush = 0;
-            g_disk_flushes++;
-        }
 
         mutexLock(&g_disk_mutex);
+        u64 spent = armGetSystemTick() - w0;
+        uint32_t took = (uint32_t)(armTicksToNs(spent) / 1000000ULL);
+        g_disk_busy_ticks += spent;
+        g_disk_busy_since = 0;
+        g_disk_bytes += written;
+        g_disk_writes++;
+        if (took >= 20) g_disk_writes_20ms++;
+        if (took >= 100) g_disk_writes_100ms++;
+        if (took > g_disk_slow_max_ms) g_disk_slow_max_ms = took;
         if (written != contig) {
             g_disk_err = true;
         }
-        g_disk_rd = (cur_rd + contig) % DISK_RING_SIZE;
+        g_disk_rd = (cur_rd + contig) % g_disk_ring_size;
         g_disk_writing = false;
         mutexUnlock(&g_disk_mutex);
     }
@@ -893,23 +1150,67 @@ static void mic_thread_func(void *arg) {
 // ---------------------------------------------------------------------------
 // Worker Thread 2: Video Capture (grc:d GrcStream_Video -> H.264 NAL -> MKV)
 // ---------------------------------------------------------------------------
+// A start code can never appear inside a unit, so finding one means two units came together.
+static bool holds_second_unit(const uint8_t *p, size_t n) {
+    for (size_t i = 2; i < n; i++) if (p[i] == 1 && p[i - 1] == 0 && p[i - 2] == 0) return true;
+    return false;
+}
+
+// Under g_mkv_mutex. The recorder paused for long or reset its clock: go on right after what is already there,
+// picture or sound, so neither ever steps back.
+static void rejoin_timeline(u64 ts_us) {
+    g_pts_offset_ms = g_video_ms + cap_stats_step_ms(&g_cap);
+    if (g_audio_end_ms > g_pts_offset_ms) g_pts_offset_ms = g_audio_end_ms;
+    g_base_ts_us = ts_us;
+}
+
+// Under g_mkv_mutex. `lost` is the recorder's own count since the previous picture.
+static void count_picture(u64 ts_us, u32 size, bool idr, u32 lost, u64 busy_us) {
+    static u64 last_tick, last_card; // Was the card busy while no picture came?
+    u64 tick = armGetSystemTick(), card = disk_busy_ticks();
+    uint32_t holes = g_cap.holes;
+    bool had_one = g_cap.frames > 0;
+    cap_stats_frame(&g_cap, ts_us, size, idr);
+    if (had_one && g_cap.holes != holes && (card - last_card) * 2 >= tick - last_tick) g_holes_card++;
+    last_tick = tick;
+    last_card = card;
+    g_cap.lost += lost;
+    if (busy_us > g_cap.busy_max_us) g_cap.busy_max_us = busy_us > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)busy_us;
+    if (busy_us > 12000) g_cap.busy_long++;
+}
+
 static void video_thread_func(void *arg) {
     (void)arg;
+    bool first = true, skipping = false; // skipping = wait for a keyframe: the pictures until then need one we do not have
+    u32 lost = 0;    // Reported by the recorder and not counted yet
+    u64 back_at = 0; // When the previous picture was handed to us
     while (g_running) {
         if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+            first = true;
+            skipping = false;
+            lost = 0;
             eventWait(&g_start_event, 100000000ULL);
             continue;
         }
 
-        u32 sz = 0;
+        u32 sz = 0, missed = 0;
         u64 ts_us = 0;
-        Result rc = studio_grcd_transfer_video(&g_grcd, g_video_buf, GRCD_VIDEO_BUF_SIZE, &sz, &ts_us);
+        u64 busy_us = first ? 0 : armTicksToNs(armGetSystemTick() - back_at) / 1000ULL;
+        Result rc = studio_grcd_transfer_video(&g_grcd, g_video_buf, g_video_buf_size, &sz, &ts_us, &missed);
+        back_at = armGetSystemTick();
+        if (R_SUCCEEDED(rc)) lost += missed;
 
         // If recording was stopped while blocked in grcdTransfer, discard cleanly!
         if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
             continue;
         }
 
+        if (rc == GRCD_FRAME_TOO_BIG) { // Ask for the next one at once: waiting here would lose it too
+            g_video_drops++;
+            g_cap.too_big++;
+            skipping = true;
+            continue;
+        }
         if (R_FAILED(rc) || sz <= 4) {
             g_video_drops++;
             svcSleepThread(5000000ULL);
@@ -922,17 +1223,33 @@ static void video_thread_func(void *arg) {
             continue;
         }
 
-        uint8_t nal_type = g_video_buf[4] & 0x1F;
+        // One unit per call is what the console does today. If headers ever come glued to the picture,
+        // take them apart instead of storing a broken one.
+        uint8_t *unit = g_video_buf;
+        while ((unit[4] & 0x1F) >= 6) {
+            size_t left = sz < 256 ? sz : 256, k = 5;
+            while (k + 4 < left && !(unit[k] == 0 && unit[k + 1] == 0 && unit[k + 2] == 0 && unit[k + 3] == 1)) k++;
+            if (k + 4 >= left) break;
+            uint8_t kind = unit[4] & 0x1F;
+            if (kind == 7 && k - 4 <= sizeof(g_dyn_sps)) { memcpy(g_dyn_sps, unit + 4, k - 4); g_dyn_sps_len = k - 4; }
+            if (kind == 8 && k - 4 <= sizeof(g_dyn_pps)) { memcpy(g_dyn_pps, unit + 4, k - 4); g_dyn_pps_len = k - 4; }
+            unit += k;
+            sz -= (u32)k;
+            g_cap.grouped++;
+        }
+
+        uint8_t nal_type = unit[4] & 0x1F;
+        if (g_cap.frames < 120 && holds_second_unit(unit + 5, sz - 5)) g_cap.grouped++;
         __atomic_store_n(&g_last_activity_ms, now_ms(), __ATOMIC_RELEASE);
 
         // Capture SPS/PPS if the game happens to emit them
         if (nal_type == 7 && (sz - 4) <= sizeof(g_dyn_sps)) {
-            memcpy(g_dyn_sps, g_video_buf + 4, sz - 4);
+            memcpy(g_dyn_sps, unit + 4, sz - 4);
             g_dyn_sps_len = sz - 4;
             continue;
         }
         if (nal_type == 8 && (sz - 4) <= sizeof(g_dyn_pps)) {
-            memcpy(g_dyn_pps, g_video_buf + 4, sz - 4);
+            memcpy(g_dyn_pps, unit + 4, sz - 4);
             g_dyn_pps_len = sz - 4;
             continue;
         }
@@ -961,12 +1278,16 @@ static void video_thread_func(void *arg) {
                     g_audio_anchored=false;
                     g_audio_written_frames=0;
                 } else if (ts_us<g_base_ts_us || ts_us>g_last_raw_vts_us+5000000ULL) {
-                    g_base_ts_us=ts_us;
-                    g_pts_offset_ms=g_live_last_video_ms+33;
+                    rejoin_timeline(ts_us);
                 }
                 g_last_raw_vts_us=ts_us;
-                g_live_last_video_ms=g_pts_offset_ms+(ts_us-g_base_ts_us)/1000;
-                yt_video(g_video_buf,sz,g_live_last_video_ms,g_dyn_sps,g_dyn_sps_len,g_dyn_pps,g_dyn_pps_len);
+                g_video_ms=g_pts_offset_ms+(ts_us-g_base_ts_us)/1000;
+                count_picture(ts_us,sz,is_idr,st==REC_WAITING_IDR?0:lost,busy_us);
+                lost=0;
+                first=false;
+                if (is_idr) skipping=false;
+                if (skipping) g_cap.skipped++;
+                else yt_video(unit,sz,g_video_ms,g_dyn_sps,g_dyn_sps_len,g_dyn_pps,g_dyn_pps_len);
                 __atomic_store_n(&g_rec_state,REC_RECORDING,__ATOMIC_RELEASE);
             }
             mutexUnlock(&g_mkv_mutex);
@@ -999,7 +1320,11 @@ static void video_thread_func(void *arg) {
                     g_audio_anchored       = false;
                     g_audio_anchor_ms      = 0;
                     g_audio_written_frames = 0;
-                    if (!mkv_write_video_nal(&g_mkv, g_video_buf, sz, 0, true)) {
+                    count_picture(ts_us, sz, true, 0, 0);
+                    lost = 0;
+                    first = false;
+                    skipping = false;
+                    if (!mkv_write_video_nal(&g_mkv, unit, sz, 0, true)) {
                         request_auto_stop(disk_fail_reason());
                     }
                     __atomic_store_n(&g_rec_state, REC_RECORDING, __ATOMIC_RELEASE);
@@ -1022,14 +1347,17 @@ static void video_thread_func(void *arg) {
                 // Seamless loading-screen / applet / clock-reset continuity:
                 // Never kill a recording if grc:d pauses >5s or resets ts_us across a scene load!
                 if (ts_us < g_base_ts_us || ts_us > g_last_raw_vts_us + 5000000ULL) {
-                    g_pts_offset_ms = g_mkv.last_video_ts_ms + 33ULL;
-                    g_base_ts_us    = ts_us;
+                    rejoin_timeline(ts_us);
                 }
                 g_last_raw_vts_us = ts_us;
+                count_picture(ts_us, sz, is_idr, lost, busy_us);
+                lost = 0;
 
                 // FAT32 4 GB safety: seamlessly split to a fresh .mkv on the next IDR keyframe at ~3.63 GB!
                 if (is_idr && g_mkv.bytes_written >= STUDIO_FAT32_SPLIT_BYTES) {
+                    g_mkv.frame_ms = cap_stats_step_ms(&g_cap);
                     mkv_close(&g_mkv);
+                    if (g_disk_err || g_disk_too_slow) request_auto_stop(disk_fail_reason()); // The next file clears these
                     g_total_recordings++;
                     generate_output_path(g_cur_file, sizeof(g_cur_file));
                     const uint8_t *sps = (g_dyn_sps_len >= 4) ? g_dyn_sps : NULL;
@@ -1042,6 +1370,7 @@ static void video_thread_func(void *arg) {
                         mkv_set_async_writer(&g_mkv, disk_queue_write, disk_queue_flush_sync, NULL);
                         g_base_ts_us           = ts_us;
                         g_pts_offset_ms        = 0;
+                        g_audio_end_ms         = 0;
                         g_audio_anchored       = false;
                         g_audio_anchor_ms      = 0;
                         g_audio_written_frames = 0;
@@ -1050,9 +1379,14 @@ static void video_thread_func(void *arg) {
                         request_auto_stop_create_failed(errno);
                     }
                 }
-                if (g_mkv.is_open) {
-                    uint64_t pts_ms = g_pts_offset_ms + (ts_us - g_base_ts_us) / 1000ULL;
-                    if (!mkv_write_video_nal(&g_mkv, g_video_buf, sz, pts_ms, is_idr)) {
+                // Card behind: freeze the picture until the next keyframe that fits. Waiting here instead would
+                // hold the lock, and then the sound is lost too.
+                g_video_ms = g_pts_offset_ms + (ts_us - g_base_ts_us) / 1000ULL;
+                if (is_idr || !skipping) skipping = disk_queue_video_room() < g_mkv.io_used + (size_t)sz + 64;
+                if (skipping) {
+                    g_cap.skipped++;
+                } else if (g_mkv.is_open) {
+                    if (!mkv_write_video_nal(&g_mkv, unit, sz, g_video_ms, is_idr)) {
                         request_auto_stop(disk_fail_reason());
                     }
                 }
@@ -1091,6 +1425,7 @@ static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts
                          g_rec_cfg.dual_audio_track ? g_mic_iso_mono : NULL);
 
     mutexLock(&g_mkv_mutex);
+    g_audio_end_ms = pts_ms + (chunk * 1000ULL + 47999ULL) / 48000ULL;
     if (g_live && __atomic_load_n(&g_want_record,__ATOMIC_ACQUIRE)) {
         yt_audio(g_mix_out_stereo,chunk,pts_ms);
     } else if (g_mkv.is_open && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
@@ -1111,15 +1446,17 @@ static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts
 // ---------------------------------------------------------------------------
 static void audio_thread_func(void *arg) {
     (void)arg;
+    bool first = true; // The first count covers the idle time before the recording
     while (g_running) {
         if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
+            first = true;
             eventWait(&g_start_event, 100000000ULL);
             continue;
         }
 
-        u32 sz = 0;
+        u32 sz = 0, lost = 0;
         u64 ts_us = 0;
-        Result rc = studio_grcd_transfer_audio(&g_grcd, g_audio_buf, GRCD_AUDIO_BUF_SIZE, &sz, &ts_us);
+        Result rc = studio_grcd_transfer_audio(&g_grcd, g_audio_buf, GRCD_AUDIO_BUF_SIZE, &sz, &ts_us, &lost);
 
         if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
             continue;
@@ -1135,6 +1472,8 @@ static void audio_thread_func(void *arg) {
         if (__atomic_load_n(&g_rec_state, __ATOMIC_ACQUIRE) != REC_RECORDING) {
             continue;
         }
+        if (first) first = false;
+        else g_audio_lost += lost;
 
         __atomic_store_n(&g_last_activity_ms, now_ms(), __ATOMIC_RELEASE);
 
@@ -1315,7 +1654,7 @@ int main(int argc, char **argv) {
     write_status_log();
 
     // Launch worker threads on Core 3 (strict real-time priority hierarchy: MITM 36 > Audio 40 > Mic 41 > Video 43 > Main 48 > Disk 50!)
-    Thread t_video, t_audio, t_mic, t_disk;
+    Thread t_video = {0}, t_audio = {0}, t_mic = {0}, t_disk = {0};
     bool audio_started = R_SUCCEEDED(threadCreate(&t_audio, audio_thread_func, NULL, NULL, 0x6000, 40, 3)) &&
                          R_SUCCEEDED(threadStart(&t_audio));
     bool mic_started   = R_SUCCEEDED(threadCreate(&t_mic,   mic_thread_func,   NULL, NULL, 0x4000, 41, 3)) &&
@@ -1324,6 +1663,13 @@ int main(int argc, char **argv) {
                          R_SUCCEEDED(threadStart(&t_video));
     bool disk_started  = R_SUCCEEDED(threadCreate(&t_disk,  disk_thread_func,  NULL, NULL, 0x4000, 50, 3)) &&
                          R_SUCCEEDED(threadStart(&t_disk));
+
+    if (audio_started) g_cpu_thread[CPU_AUDIO] = t_audio.handle;
+    if (mic_started)   g_cpu_thread[CPU_MIC]   = t_mic.handle;
+    if (video_started) g_cpu_thread[CPU_VIDEO] = t_video.handle;
+    if (disk_started)  g_cpu_thread[CPU_DISK]  = t_disk.handle;
+    g_cpu_thread[CPU_MAIN] = threadGetCurHandle();
+    calm_mark();
 
     g_capture_ok=video_started && audio_started && mic_started && disk_started;
     if (!g_capture_ok) {
@@ -1486,14 +1832,16 @@ int main(int argc, char **argv) {
             if (yt_finished()) {
                 stop_recording(s==L_PASSED ? "rehearsal_ok" : s==L_ERROR ? "live_error" : "live_cancel",s==L_ERROR);
                 prev_live_state=0;
-            } else if (s!=prev_live_state || t-live_log>5000) {
+            } else if (s!=prev_live_state || t-live_log>15000) {
                 if (g_hidsys_ok && (s!=prev_live_state || t-last_led_refresh_ms>25000)) {
                     studio_led_set(s==L_ON || s==L_CHECK ? STUDIO_LED_RECORDING : STUDIO_LED_WAITING,true);
                     last_led_refresh_ms=t;
                 }
                 prev_live_state=s;
                 live_log=t;
+                fsSetPriority(FsPriority_Background); // Like the recording: never hold the capture for a log
                 write_status_log();
+                fsSetPriority(FsPriority_Normal);
             }
         } else if (g_want_record) {
             uint64_t last_act = __atomic_load_n(&g_last_activity_ms, __ATOMIC_ACQUIRE);
@@ -1521,7 +1869,10 @@ int main(int argc, char **argv) {
                 stop_recording("auto_stop_idle_or_sleep", false);
             } else if (now_chk > last_disk_check_ms && (now_chk - last_disk_check_ms) >= 30000ULL) {
                 last_disk_check_ms = now_chk;
-                if (get_sd_free_mb() < 200ULL) {
+                fsSetPriority(FsPriority_Background);
+                uint64_t free_mb = get_sd_free_mb();
+                fsSetPriority(FsPriority_Normal);
+                if (free_mb < 200ULL) {
                     stop_recording("auto_stop_sd_low", true);
                 }
             }
@@ -1537,6 +1888,7 @@ int main(int argc, char **argv) {
             if (t_now - last_log_ms >= 30000ULL) {
                 last_log_ms = t_now;
                 write_status_log();
+                calm_mark();
             }
         }
 

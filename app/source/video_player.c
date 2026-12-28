@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <switch.h>
+
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
@@ -84,13 +86,13 @@ static SDL_Texture *yuv420p_to_thumb_texture(SDL_Renderer *ren, const AVFrame *f
     return tex;
 }
 
-static int64_t estimate_duration_ms(const AVFormatContext *fmt, uint64_t file_size_bytes) {
+static int64_t estimate_duration_ms(const AVFormatContext *fmt, uint64_t file_size_bytes, int fps) {
     if (fmt && fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
         return fmt->duration / 1000LL;
     }
     if (file_size_bytes > 0) {
-        // Real measured SwitchStudio rate ~842 KB/s
-        return (int64_t)((file_size_bytes * 1000ULL) / 842000ULL);
+        // Measured SwitchStudio rates: ~842 KB/s at 30 fps, ~1210 KB/s at 60 fps
+        return (int64_t)((file_size_bytes * 1000ULL) / (fps == 60 ? 1210000ULL : 842000ULL));
     }
     return 0;
 }
@@ -107,13 +109,11 @@ bool video_probe_thumbnail(SDL_Renderer *ren, const char *path, uint64_t file_si
     char url[300];
     if (avformat_open_input(&fmt, media_url(url, sizeof(url), path), NULL, NULL) < 0) {
         avformat_free_context(fmt);
-        out->duration_ms = estimate_duration_ms(NULL, file_size_bytes);
+        out->duration_ms = estimate_duration_ms(NULL, file_size_bytes, 30);
         return false;
     }
 
     avformat_find_stream_info(fmt, NULL);
-    out->duration_ms = estimate_duration_ms(fmt, file_size_bytes);
-
     int vid_idx = -1;
     for (unsigned i = 0; i < fmt->nb_streams; i++) {
         enum AVMediaType t = fmt->streams[i]->codecpar->codec_type;
@@ -125,6 +125,8 @@ bool video_probe_thumbnail(SDL_Renderer *ren, const char *path, uint64_t file_si
             out->audio_tracks++;
         }
     }
+    int64_t pts = 0, prev = AV_NOPTS_VALUE;
+    int     near = 0, far = 0; // Pictures 1/60 s after the last one, or more
 
     if (vid_idx >= 0 && ren) {
         const AVCodec *codec = avcodec_find_decoder(fmt->streams[vid_idx]->codecpar->codec_id);
@@ -140,10 +142,14 @@ bool video_probe_thumbnail(SDL_Renderer *ren, const char *path, uint64_t file_si
                     if (pkt && frm) {
                         bool got_thumb = false;
                         int tries = 0;
-                        while (!got_thumb && tries < 60 && av_read_frame(fmt, pkt) >= 0) {
+                        while ((!got_thumb || near + far < 12) && tries < 60 && av_read_frame(fmt, pkt) >= 0) {
                             tries++;
                             if (pkt->stream_index == vid_idx) {
-                                if (avcodec_send_packet(ctx, pkt) == 0) {
+                                // The rate written in the video itself says 60 even at 30 fps: measure it
+                                pts = av_rescale_q(pkt->pts, fmt->streams[vid_idx]->time_base, (AVRational){ 1, 1000 });
+                                if (prev != AV_NOPTS_VALUE && pts > prev) *(pts - prev <= 20 ? &near : &far) += 1;
+                                prev = pts;
+                                if (!got_thumb && avcodec_send_packet(ctx, pkt) == 0) {
                                     if (avcodec_receive_frame(ctx, frm) == 0) {
                                         out->thumb = yuv420p_to_thumb_texture(ren, frm);
                                         got_thumb = true;
@@ -168,16 +174,25 @@ bool video_probe_thumbnail(SDL_Renderer *ren, const char *path, uint64_t file_si
         }
     }
 
+    out->fps         = near + far == 0 ? 0 : (near > far ? 60 : 30);
+    out->duration_ms = estimate_duration_ms(fmt, file_size_bytes, out->fps);
     avformat_close_input(&fmt);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// Fullscreen 720p30 MKV Video Player
+// Fullscreen 720p30 / 720p60 MKV Video Player
 // ---------------------------------------------------------------------------
 #define VP_PCM_RING_FRAMES 131072 // 2.7 s: a jump may have to read past a hole in the picture
 #define VP_PCM_RING_MASK   (VP_PCM_RING_FRAMES - 1)
-#define VP_VIDEO_QUEUE     64 // ~2 s of compressed video waiting for the decoder
+#define VP_PCM_KEEP        8192   // Pausing gives back the sound sent to the speaker and not heard yet
+#define VP_VIDEO_QUEUE     128 // ~2 s of compressed video at 60 fps waiting for the decoder
+
+// Only for 60 fps videos, where a big picture takes longer to decode than it stays on screen
+#define VP_READY       6   // Pictures decoded ahead of time (100 ms)
+#define VP_AHEAD_MS    7   // Time per screen refresh that may be spent on them
+#define VP_LATE_MS     45  // Later than this, a picture gives way to the next one that is due
+#define VP_GIVE_UP_MS  600 // Later than this, jump to the next keyframe
 
 struct VideoPlayer {
     AVFormatContext *fmt;
@@ -209,6 +224,16 @@ struct VideoPlayer {
     int      vq_head;
     int      vq_count;
     bool     draining; // End of file already signalled to the decoder
+
+    AVFrame *ready[VP_READY];
+    int64_t  ready_pts[VP_READY];
+    int      ready_head;
+    int      ready_count;
+    int64_t  last_pkt_pts;
+    int      short_gaps; // Video packets in a row that came 1/60 s apart
+    bool     fast;       // This is a 60 fps video
+    int      hungry;     // Refreshes without pictures ready
+    bool     boosted;
 
     AVPacket *aud_pkt;     // Sound packet waiting for room in the ring
     bool     aud_waiting;
@@ -298,7 +323,7 @@ static bool vp_push_waiting_audio(VideoPlayer *vp) {
     int64_t apts   = pts_to_ms(pkt->pts, vp->fmt->streams[pkt->stream_index]->time_base);
     int64_t frames = pkt->size / (mono ? 2 : 4);
     if (frames > VP_PCM_RING_FRAMES / 4) frames = VP_PCM_RING_FRAMES / 4; // Damaged file
-    int64_t room   = (int64_t)VP_PCM_RING_FRAMES - (int64_t)pcm_ring_avail(vp) - frames;
+    int64_t room   = (int64_t)VP_PCM_RING_FRAMES - VP_PCM_KEEP - (int64_t)pcm_ring_avail(vp) - frames;
     int64_t hole_ms = apts - vp->pcm_tail_pts_ms;
 
     // Above 5 s the picture has stopped too (the console slept, for example): skip the dead time
@@ -337,19 +362,27 @@ static void vq_clear(VideoPlayer *vp) {
 }
 
 static void vq_push(VideoPlayer *vp, AVPacket *pkt) {
+    int64_t pts = pts_to_ms(pkt->pts, vp->fmt->streams[vp->vid_stream]->time_base);
+    int64_t gap = pts - vp->last_pkt_pts;
+    vp->last_pkt_pts = pts;
+    vp->short_gaps   = (gap > 0 && gap <= 20) ? vp->short_gaps + 1 : 0;
+    if (vp->short_gaps >= 8 && !vp->fast) {
+        vp->fast = true;
+        vp->duration_ms = estimate_duration_ms(vp->fmt, vp->file_size_bytes, 60);
+    }
+
     AVPacket *keep = av_packet_alloc();
     if (!keep) return;
     av_packet_move_ref(keep, pkt);
     vp->vq[(vp->vq_head + vp->vq_count++) % VP_VIDEO_QUEUE] = keep;
 }
 
-// Decodes the next picture into vp->vframe, feeding the decoder from the queue as it asks for more.
-static bool vp_next_frame(VideoPlayer *vp) {
+// Decodes the next picture, feeding the decoder from the queue as it asks for more.
+static bool vp_decode(VideoPlayer *vp, AVFrame *out, int64_t *pts_ms) {
     while (true) {
-        int r = avcodec_receive_frame(vp->vctx, vp->vframe);
+        int r = avcodec_receive_frame(vp->vctx, out);
         if (r == 0) {
-            vp->pending_vpts_ms = pts_to_ms(vp->vframe->best_effort_timestamp,
-                                            vp->fmt->streams[vp->vid_stream]->time_base);
+            *pts_ms = pts_to_ms(out->best_effort_timestamp, vp->fmt->streams[vp->vid_stream]->time_base);
             return true;
         }
         if (r != AVERROR(EAGAIN) && (vp->draining || vp->vq_count == 0)) return false; // Drained, or nothing left to try
@@ -365,6 +398,73 @@ static bool vp_next_frame(VideoPlayer *vp) {
         } else {
             return false;
         }
+    }
+}
+
+static void ready_clear(VideoPlayer *vp) {
+    for (int i = 0; i < VP_READY; i++) {
+        if (vp->ready[i]) av_frame_unref(vp->ready[i]);
+    }
+    vp->ready_count = 0;
+}
+
+// Decodes one more picture ahead of time.
+static bool ready_add(VideoPlayer *vp) {
+    if (vp->ready_count >= VP_READY) return false;
+    int at = (vp->ready_head + vp->ready_count) % VP_READY;
+    if (!vp->ready[at] && !(vp->ready[at] = av_frame_alloc())) return false;
+    if (!vp_decode(vp, vp->ready[at], &vp->ready_pts[at])) return false;
+    vp->ready_count++;
+    return true;
+}
+
+// Puts the next picture in vp->vframe.
+static bool vp_next_frame(VideoPlayer *vp) {
+    if (vp->ready_count == 0) return vp_decode(vp, vp->vframe, &vp->pending_vpts_ms);
+    av_frame_unref(vp->vframe);
+    av_frame_move_ref(vp->vframe, vp->ready[vp->ready_head]);
+    vp->pending_vpts_ms = vp->ready_pts[vp->ready_head];
+    vp->ready_head = (vp->ready_head + 1) % VP_READY;
+    vp->ready_count--;
+    return true;
+}
+
+// The console runs the CPU faster (and the GPU, almost idle here, slower) while this is on.
+static void vp_boost(VideoPlayer *vp, bool on) {
+    if (on == vp->boosted) return;
+    vp->hungry = 0;
+    if (R_SUCCEEDED(appletSetCpuBoostMode(on ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal))) vp->boosted = on;
+}
+
+// Far behind: throw away what is waiting up to the last keyframe that is already due.
+static void vp_skip_to_key(VideoPlayer *vp, int64_t clock_ms) {
+    AVRational tb = vp->fmt->streams[vp->vid_stream]->time_base;
+    int key = -1;
+    for (int i = 0; i < vp->vq_count; i++) {
+        const AVPacket *p = vp->vq[(vp->vq_head + i) % VP_VIDEO_QUEUE];
+        int64_t pts = pts_to_ms(p->pts, tb);
+        if (pts > clock_ms) break;
+        if ((p->flags & AV_PKT_FLAG_KEY) && pts > vp->pending_vpts_ms) key = i;
+    }
+    if (key < 0) return;
+    for (int i = 0; i < key; i++) {
+        av_packet_free(&vp->vq[vp->vq_head]);
+        vp->vq_head = (vp->vq_head + 1) % VP_VIDEO_QUEUE;
+        vp->vq_count--;
+    }
+    avcodec_flush_buffers(vp->vctx);
+    vp->draining = false;
+    ready_clear(vp);
+    vp->has_pending_vframe = vp_next_frame(vp);
+}
+
+// The picture waiting in vp->vframe is late: move on to the newest one that is due, without showing the ones between.
+static void vp_drop_late(VideoPlayer *vp, int64_t clock_ms, uint64_t started) {
+    if (clock_ms - vp->pending_vpts_ms > VP_GIVE_UP_MS) vp_skip_to_key(vp, clock_ms);
+    while (vp->has_pending_vframe && clock_ms - vp->pending_vpts_ms > VP_LATE_MS && SDL_GetTicks64() - started < 12) {
+        if (vp->ready_count == 0 && !ready_add(vp)) break;
+        if (vp->ready_pts[vp->ready_head] > clock_ms) break;
+        vp_next_frame(vp);
     }
 }
 
@@ -417,7 +517,7 @@ static void format_mmss(int64_t ms, char *out, size_t cap) {
     }
 }
 
-VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *display_title, uint64_t file_size_bytes) {
+VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *display_title, uint64_t file_size_bytes, int fps) {
     if (!ren || !path) return NULL;
 
     VideoPlayer *vp = (VideoPlayer *)calloc(1, sizeof(VideoPlayer));
@@ -446,8 +546,6 @@ VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *
     }
 
     avformat_find_stream_info(vp->fmt, NULL);
-    vp->duration_ms = estimate_duration_ms(vp->fmt, file_size_bytes);
-
     for (unsigned i = 0; i < vp->fmt->nb_streams; i++) {
         AVCodecParameters *cp = vp->fmt->streams[i]->codecpar;
         if (cp->codec_type == AVMEDIA_TYPE_VIDEO && vp->vid_stream < 0) {
@@ -460,6 +558,9 @@ VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *
             vp->aud_count++;
         }
     }
+
+    vp->fast        = fps == 60;
+    vp->duration_ms = estimate_duration_ms(vp->fmt, file_size_bytes, fps);
 
     if (vp->vid_stream < 0 || vp->width <= 0 || vp->height <= 0) {
         video_player_close(vp);
@@ -478,7 +579,9 @@ VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *
         return NULL;
     }
     avcodec_parameters_to_context(vp->vctx, vp->fmt->streams[vp->vid_stream]->codecpar);
-    vp->vctx->thread_count = 3;
+    // At 60 fps a keyframe takes longer than one picture lasts. With more pictures in the works than CPU cores,
+    // it is finished by the time the screen asks for it.
+    vp->vctx->thread_count = vp->fast ? 6 : 3;
     vp->vctx->thread_type  = FF_THREAD_FRAME | FF_THREAD_SLICE;
     vp->vctx->flags2      |= AV_CODEC_FLAG2_FAST;
 
@@ -542,7 +645,11 @@ void video_player_close(VideoPlayer *vp) {
         audio_out_close();
         vp->audio_ok = false;
     }
+    vp_boost(vp, false);
     vq_clear(vp);
+    for (int i = 0; i < VP_READY; i++) {
+        if (vp->ready[i]) av_frame_free(&vp->ready[i]);
+    }
     if (vp->yuv_tex) SDL_DestroyTexture(vp->yuv_tex);
     if (vp->pkt)     av_packet_free(&vp->pkt);
     if (vp->aud_pkt) av_packet_free(&vp->aud_pkt);
@@ -607,7 +714,7 @@ void video_player_update(VideoPlayer *vp) {
         if (!vp->has_pending_vframe) vp->has_pending_vframe = vp_next_frame(vp);
 
         bool need_audio = vp->aud_count > 0 && vp->audio_ok && pcm_ring_avail(vp) < 12288;
-        bool need_video = !vp->has_pending_vframe;
+        bool need_video = !vp->has_pending_vframe || (vp->fast && vp->vq_count < 8);
         if (!need_audio && !need_video) break;
         // Never read what there is no room to keep
         if (vp->vq_count >= VP_VIDEO_QUEUE || vp->aud_waiting) break;
@@ -647,7 +754,11 @@ void video_player_update(VideoPlayer *vp) {
         }
     }
 
+    // After the end of the file: the pictures still waiting in the queue and in the decoder
+    if (vp->eof && !vp->has_pending_vframe) vp->has_pending_vframe = vp_next_frame(vp);
+
     // Present decoded video frame when its PTS arrives
+    if (vp->fast && vp->has_pending_vframe && vp->first_frame_shown) vp_drop_late(vp, clock_ms, now_wall);
     if (vp->has_pending_vframe) {
         if (!vp->first_frame_shown || vp->pending_vpts_ms <= clock_ms + 10) {
             upload_frame_to_texture(vp, vp->vframe);
@@ -657,21 +768,26 @@ void video_player_update(VideoPlayer *vp) {
             vp->has_pending_vframe = false;
 
             // If we fell slightly behind (>75ms), immediately decode 1 catch-up frame
-            if (clock_ms - vp->current_pos_ms > 75) vp->has_pending_vframe = vp_next_frame(vp);
+            if (!vp->fast && clock_ms - vp->current_pos_ms > 75) vp->has_pending_vframe = vp_next_frame(vp);
         }
-    } else if (vp->eof) {
-        // Show the pictures still waiting in the queue and in the decoder
-        vp->has_pending_vframe = vp_next_frame(vp);
-        if (!vp->has_pending_vframe && !vp->aud_waiting && pcm_ring_avail(vp) == 0 && audio_out_queued_ms() == 0) {
-            // Reached end of recording cleanly
-            vp->ended  = true;
-            vp->paused = true;
-            vp->current_pos_ms = vp->duration_ms;
-            vp->osd_timer = 240;
-        }
+    } else if (vp->eof && !vp->aud_waiting && pcm_ring_avail(vp) == 0 && audio_out_queued_ms() == 0) {
+        // Reached end of recording cleanly
+        vp->ended  = true;
+        vp->paused = true;
+        vp->current_pos_ms = vp->duration_ms;
+        vp->osd_timer = 240;
+        vp_boost(vp, false);
     }
 
-    // Smooth UI timeline position tracking between 33ms video frames
+    if (vp->fast && !vp->paused) {
+        bool work = vp->vq_count > 0 || vp->eof;
+        while (SDL_GetTicks64() - now_wall < VP_AHEAD_MS && ready_add(vp)) { }
+        // The decoder is not keeping up on its own
+        if (work && !vp->draining) vp->hungry = vp->ready_count < 2 ? vp->hungry + 1 : 0;
+        if (vp->hungry > 10) vp_boost(vp, true);
+    }
+
+    // Smooth UI timeline position tracking between video frames
     if (!vp->paused && clock_ms > vp->current_pos_ms && clock_ms <= vp->duration_ms + 250) {
         vp->current_pos_ms = clock_ms;
     }
@@ -691,6 +807,7 @@ void video_player_toggle_pause(VideoPlayer *vp) {
     vp->paused = !vp->paused;
     vp->osd_timer = 180;
     if (vp->paused) {
+        vp_boost(vp, false);
         vp->clock_base_ms = vp->current_pos_ms;
         if (vp->audio_ok) {
             // The sound already sent to the speaker but not heard yet goes back to the ring, so resuming skips nothing
@@ -783,6 +900,8 @@ void video_player_seek_ms(VideoPlayer *vp, int64_t target_ms) {
     }
     avcodec_flush_buffers(vp->vctx);
     vq_clear(vp);
+    ready_clear(vp);
+    vp->hungry   = 0;
     vp->draining = false;
     pcm_ring_clear(vp);
     vp->pcm_tail_pts_ms = target_ms - 30; // Sound is taken from here on
@@ -1020,8 +1139,8 @@ void video_player_render(VideoPlayer *vp, UiGfx *g) {
     // Title & specs
     ui_text_clipped_mid(g, FONT_LG, 164, 30, 620, COL_TEXT, vp->title);
     char meta[96];
-    snprintf(meta, sizeof(meta), "%dx%d  •  %.1f MB%s",
-             vp->width, vp->height, (double)vp->file_size_bytes / (1024.0 * 1024.0),
+    snprintf(meta, sizeof(meta), "%dx%d  •  %d fps  •  %.1f MB%s",
+             vp->width, vp->height, vp->fast ? 60 : 30, (double)vp->file_size_bytes / (1024.0 * 1024.0),
              vp->aud_count >= 2 ? T("  •  Áudio Duplo", "  •  Dual Audio") : "");
     ui_text_mid(g, FONT_XS, 164, 52, COL_MUTED, meta);
 

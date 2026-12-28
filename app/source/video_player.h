@@ -17,6 +17,7 @@ typedef struct {
     int          width;
     int          height;
     int          audio_tracks;
+    int          fps;        // 30, 60 or 0 (unknown)
     SDL_Texture *thumb;      // 320x180 RGBA thumbnail (NULL if unavailable)
 } VideoProbeInfo;
 
@@ -26,7 +27,7 @@ bool video_probe_thumbnail(SDL_Renderer *ren, const char *path, uint64_t file_si
 
 typedef struct VideoPlayer VideoPlayer;
 
-VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *display_title, uint64_t file_size_bytes);
+VideoPlayer *video_player_open(SDL_Renderer *ren, const char *path, const char *display_title, uint64_t file_size_bytes, int fps); // fps from the probe, 0 = unknown
 void         video_player_close(VideoPlayer *vp);
 
 // Advances demux, H.264 decode, audio streaming, and A/V sync. Call once per frame!

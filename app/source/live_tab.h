@@ -7,4 +7,4 @@
 
 const char *live_tab_input(u64 down, bool tap, int x, int y, bool poll, bool mic,
                            StudioConfig *cfg, bool *cfg_changed);
-void live_tab_draw(UiGfx *ui, bool mic, const StudioConfig *cfg, int32_t peak);
+void live_tab_draw(UiGfx *ui, bool mic, const StudioConfig *cfg, int32_t peak, int fps);

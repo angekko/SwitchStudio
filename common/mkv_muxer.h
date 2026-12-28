@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-// Default Switch 720p30 H.264 SPS/PPS payloads (without 4-byte Annex-B start code)
+// Default Switch 720p H.264 (level 3.2, valid up to 60 fps) SPS/PPS payloads (without 4-byte Annex-B start code)
 extern const uint8_t MKV_SWITCH_SPS[16];
 extern const uint8_t MKV_SWITCH_PPS[4];
 
@@ -35,6 +35,7 @@ typedef struct {
     uint64_t cluster_ts_ms;
     uint64_t last_video_ts_ms;
     uint64_t last_audio_ts_ms;
+    uint32_t frame_ms;      // Usual distance between pictures (33 at 30 fps, 17 at 60 fps); 0 = 33
 
     uint64_t bytes_written;
     uint32_t video_frames;

@@ -2,7 +2,7 @@
 
 #include <string.h>
 
-// Official Switch Tegra NVENC 720p30 High@L3.2 SPS & PPS (raw NAL without 00 00 00 01)
+// Official Switch Tegra NVENC 720p High@L3.2 SPS & PPS (raw NAL without 00 00 00 01)
 const uint8_t MKV_SWITCH_SPS[16] = {
     0x67, 0x64, 0x0C, 0x20, 0xAC, 0x2B, 0x40, 0x28,
     0x02, 0xDD, 0x35, 0x01, 0x0D, 0x01, 0xE0, 0x80
@@ -320,7 +320,7 @@ bool mkv_open(MkvMuxer *m,
 
     m->fp = fopen(path, "wb");
     if (!m->fp) return false;
-    setvbuf(m->fp, NULL, _IONBF, 0); // Direct unbuffered 64 KB sequential writes to fs-srv (zero double-buffering!)
+    setvbuf(m->fp, NULL, _IONBF, 0); // The async writer already sends large whole blocks
 
     m->io_buf = io_buf;
     m->io_buf_size = io_buf_size;
@@ -567,7 +567,7 @@ void mkv_close(MkvMuxer *m) {
 
         // Patch final Duration (in TimestampScale = 1 ms units) on clean close
         if (m->duration_file_offset > 0) {
-            uint64_t end_ms = m->last_video_ts_ms + 33ULL;
+            uint64_t end_ms = m->last_video_ts_ms + (m->frame_ms ? m->frame_ms : 33U);
             if (m->last_audio_ts_ms + 22ULL > end_ms) {
                 end_ms = m->last_audio_ts_ms + 22ULL;
             }

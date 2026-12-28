@@ -32,9 +32,9 @@ void studio_grcd_close(StudioGrcd *g) {
     g->sessions_open = false;
 }
 
-static Result _grcd_raw_transfer(Service *srv, GrcStream stream, void *buf, size_t size, u32 *data_size, u64 *start_ts) {
+static Result _grcd_raw_transfer(Service *srv, GrcStream stream, void *buf, size_t size, u32 *data_size, u64 *start_ts, u32 *lost) {
     struct {
-        u32 num_frames;
+        u32 num_lost; // Named "num_frames" elsewhere; the recorder counts here what it dropped while we were away
         u32 data_size;
         u64 start_timestamp;
     } out;
@@ -48,6 +48,7 @@ static Result _grcd_raw_transfer(Service *srv, GrcStream stream, void *buf, size
     if (R_SUCCEEDED(rc)) {
         if (data_size) *data_size = out.data_size;
         if (start_ts)  *start_ts  = out.start_timestamp;
+        if (lost)      *lost      = out.num_lost;
     }
     return rc;
 }
@@ -66,27 +67,27 @@ static bool _grcd_ensure_begin(StudioGrcd *g, Result *out_rc) {
     return true;
 }
 
-Result studio_grcd_transfer_video(StudioGrcd *g, void *buf, size_t max_size, u32 *out_size, u64 *out_ts_us) {
+Result studio_grcd_transfer_video(StudioGrcd *g, void *buf, size_t max_size, u32 *out_size, u64 *out_ts_us, u32 *out_lost) {
     if (!g || !g->sessions_open) return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-    Result rc = _grcd_raw_transfer(&g->video_svc, GrcStream_Video, buf, max_size, out_size, out_ts_us);
+    Result rc = _grcd_raw_transfer(&g->video_svc, GrcStream_Video, buf, max_size, out_size, out_ts_us, out_lost);
     if (rc == GRCD_NOT_INITIALIZED) {
         Result brc = 0;
         if (_grcd_ensure_begin(g, &brc)) {
             if (R_FAILED(brc)) return brc;
-            rc = _grcd_raw_transfer(&g->video_svc, GrcStream_Video, buf, max_size, out_size, out_ts_us);
+            rc = _grcd_raw_transfer(&g->video_svc, GrcStream_Video, buf, max_size, out_size, out_ts_us, out_lost);
         }
     }
     return rc;
 }
 
-Result studio_grcd_transfer_audio(StudioGrcd *g, void *buf, size_t max_size, u32 *out_size, u64 *out_ts_us) {
+Result studio_grcd_transfer_audio(StudioGrcd *g, void *buf, size_t max_size, u32 *out_size, u64 *out_ts_us, u32 *out_lost) {
     if (!g || !g->sessions_open) return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-    Result rc = _grcd_raw_transfer(&g->audio_svc, GrcStream_Audio, buf, max_size, out_size, out_ts_us);
+    Result rc = _grcd_raw_transfer(&g->audio_svc, GrcStream_Audio, buf, max_size, out_size, out_ts_us, out_lost);
     if (rc == GRCD_NOT_INITIALIZED) {
         Result brc = 0;
         if (_grcd_ensure_begin(g, &brc)) {
             if (R_FAILED(brc)) return brc;
-            rc = _grcd_raw_transfer(&g->audio_svc, GrcStream_Audio, buf, max_size, out_size, out_ts_us);
+            rc = _grcd_raw_transfer(&g->audio_svc, GrcStream_Audio, buf, max_size, out_size, out_ts_us, out_lost);
         }
     }
     return rc;

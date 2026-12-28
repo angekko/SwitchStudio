@@ -19,3 +19,4 @@ int  rtmp_open(const RtmpIo *io, const char *app, const char *tc_url, const char
 bool rtmp_pump(void);
 bool rtmp_send(uint8_t kind, uint32_t ms, const Span *parts, size_t count);
 void rtmp_cleanup(void);
+void rtmp_set_video_rate(unsigned fps, unsigned kbps); // Announced to the platform in the next rtmp_open()

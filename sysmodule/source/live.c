@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include <string.h>
 
-// Live and local MKV recording are mutually exclusive and share the 1 MiB ring buffer.
+// Live and local MKV recording are mutually exclusive and share the ring buffer (1 MiB, or 2 MiB at 60 fps).
 static Handle   port, session;
 static Result   registration = 0xffffffffU;
 static uint64_t accepted, armed_until;
@@ -20,6 +20,8 @@ static atomic_bool busy, running, ready, failed, complete;
 static bool     rehearsal;
 static atomic_uint state, error, frames_sent, audio_sent, retries, lost, peak;
 static uint8_t *ring;
+static unsigned ring_bytes = LIVE_BYTES;
+static unsigned video_fps = 30;
 static atomic_uint rd, wr;
 static bool     dropping;
 static uint8_t  config[128];
@@ -63,6 +65,19 @@ Result yt_setup(uint8_t *queue) {
     if (R_SUCCEEDED(registration))
         registration = smRegisterService(&port, smEncodeName(LIVE_PORT), false, 2);
     return registration;
+}
+
+bool yt_set_queue(uint8_t *queue, unsigned bytes) {
+    if (busy || running || !queue || !bytes || (bytes & (bytes - 1))) return false;
+    ring = queue;
+    ring_bytes = bytes;
+    return true;
+}
+
+void yt_set_video_rate(unsigned fps, unsigned kbps) {
+    if (busy || running) return;
+    video_fps = fps >= 50 ? 60 : 30;
+    rtmp_set_video_rate(video_fps, kbps);
 }
 
 static unsigned action(LiveRequest *in, bool occupied) {
@@ -165,16 +180,16 @@ void yt_control(bool occupied) {
     session = 0;
 }
 
-// Lock-free SPSC ring (1 MiB, power-of-two wrap) with 64 KiB audio-priority reserve
+// Lock-free SPSC ring (power-of-two wrap) with 64 KiB audio-priority reserve
 static void push_at(unsigned offset, const void *src, unsigned n) {
-    unsigned pos = offset % LIVE_BYTES, head = LIVE_BYTES - pos;
+    unsigned pos = offset % ring_bytes, head = ring_bytes - pos;
     if (head > n) head = n;
     memcpy(ring + pos, src, head);
     if (head < n) memcpy(ring, (const uint8_t *)src + head, n - head);
 }
 
 static void copy_at(void *dst, unsigned offset, unsigned n) {
-    unsigned pos = offset % LIVE_BYTES, head = LIVE_BYTES - pos;
+    unsigned pos = offset % ring_bytes, head = ring_bytes - pos;
     if (head > n) head = n;
     memcpy(dst, ring + pos, head);
     if (head < n) memcpy((uint8_t *)dst + head, ring, n - head);
@@ -184,7 +199,7 @@ static void enqueue(unsigned kind, const void *payload, unsigned n, uint64_t ms)
     unsigned w = wr, used = w - rd;
     Item item = { n, kind, ms };
     unsigned reserve = (kind == 8) ? 0u : (64u * 1024u);
-    if (used > LIVE_BYTES || n + sizeof item + reserve > LIVE_BYTES - used) {
+    if (used > ring_bytes || n + sizeof item + reserve > ring_bytes - used) {
         lost++;
         if (kind != 8) dropping = true;
         return;
@@ -199,7 +214,7 @@ static void enqueue(unsigned kind, const void *payload, unsigned n, uint64_t ms)
 
 void yt_video(const uint8_t *nal, size_t n, uint64_t ms,
               const uint8_t *sps, size_t ns, const uint8_t *pps, size_t np) {
-    if (!active() || n <= 4 || n > 0x54000) return;
+    if (!active() || n <= 4 || n > LIVE_FRAME_MAX) return;
     unsigned kind = nal[4] & 31;
     if (kind == 5 && !ready) {
         if (ns < 4) { sps = MKV_SWITCH_SPS; ns = sizeof MKV_SWITCH_SPS; }
@@ -253,7 +268,7 @@ static int stream(void) {
         if (wr == at) { eventWait(&wake, 10000000ULL); continue; }
         Item item;
         copy_at(&item, at, sizeof item);
-        if (!item.size || item.size > 0x54000 || item.size + sizeof item > wr - at) return 34;
+        if (!item.size || item.size > LIVE_FRAME_MAX || item.size + sizeof item > wr - at) return 34;
         unsigned from = at + sizeof item;
         if (!started && item.kind == 5) {
             origin = item.ms;
@@ -287,10 +302,10 @@ static int stream(void) {
                 uint8_t prefix[9];
                 size_t size = live_video_prefix((uint8_t)item.kind, item.size, prefix);
                 if (!size) return 34;
-                unsigned pos = from % LIVE_BYTES, head = LIVE_BYTES - pos;
+                unsigned pos = from % ring_bytes, head = ring_bytes - pos;
                 if (head > item.size) head = item.size;
                 Span parts[] = { { prefix, size }, { ring + pos, head }, { ring, item.size - head } };
-                ts += 33;
+                ts += 33; // Delay of our AAC encoder (1600 samples), not the time between pictures
                 if (ts < last_v) ts = last_v;
                 if (!send_parts(9, (uint32_t)ts, parts, 3)) return 38;
                 last_v = ts;
@@ -300,7 +315,7 @@ static int stream(void) {
                 state = rehearsal ? L_CHECK : L_ON;
                 error = 0;
                 if (rehearsal && t - begin >= 15000) {
-                    if (frames_sent - vf < 120 || audio_sent - af < 300) return 39;
+                    if (frames_sent - vf < video_fps * 4 || audio_sent - af < 300) return 39;
                     state = L_PASSED;
                     complete = true;
                 }

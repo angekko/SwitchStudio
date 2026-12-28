@@ -1,6 +1,6 @@
 .PHONY: all sysmodule app clean release test
 
-VERSION := 3.2.1
+VERSION := 3.3.1
 DIST    := release
 
 all: sysmodule app
@@ -16,6 +16,10 @@ test:
 	@rm -f /tmp/test_live_ctrl
 	@gcc -Wall -Wextra -Werror -Icommon tests/test_stop_reason.c -o /tmp/test_stop_reason && /tmp/test_stop_reason
 	@rm -f /tmp/test_stop_reason
+	@gcc -Wall -Wextra -Werror -Icommon tests/test_system_fps.c -o /tmp/test_system_fps && /tmp/test_system_fps
+	@rm -f /tmp/test_system_fps
+	@gcc -Wall -Wextra -Werror -Icommon tests/test_fps_setting.c -o /tmp/test_fps_setting && /tmp/test_fps_setting
+	@rm -f /tmp/test_fps_setting
 	@bash tests/sim/run.sh
 
 release: all

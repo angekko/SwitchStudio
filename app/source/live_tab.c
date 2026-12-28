@@ -332,7 +332,7 @@ static const char *state_title(void) {
     }
 }
 
-static const char *detail(unsigned plat) {
+static const char *detail(unsigned plat, int fps) {
     if (!online) return T("Reinicie o Switch após atualizar o sysmodule.",
                           "Reboot Switch after updating sys-studio.");
     if (status.armed) return T("Atalho armado por 10 min • 1 sessão.",
@@ -341,14 +341,19 @@ static const char *detail(unsigned plat) {
         case 0:
             if (status.state == L_PASSED) return T("Conexão, vídeo e AAC validados sem publicar!",
                                                    "Connection, video & AAC verified (not published)!");
-            if (status.state == L_ON)     return T("Enviando 720p30 + AAC estéreo em tempo real.",
-                                                   "Streaming 720p30 + stereo AAC in real time.");
+            if (status.state == L_ON)     return fps == 60
+                                              ? T("Enviando 720p60 + AAC estéreo em tempo real.", "Streaming 720p60 + stereo AAC in real time.")
+                                              : T("Enviando 720p30 + AAC estéreo em tempo real.", "Streaming 720p30 + stereo AAC in real time.");
             if (plat == L_PLAT_YOUTUBE)   return T("No YouTube Studio: Público + Início automático.",
                                                    "YouTube Studio: Public + Auto-start ON.");
+            if (fps == 60 && plat == L_PLAT_TWITCH) return T("A 60 fps a live usa 8 Mb/s. A Twitch recomenda até 6.",
+                                                            "At 60 fps the live uses 8 Mb/s. Twitch recommends up to 6.");
             if (plat == L_PLAT_TWITCH)    return T("Twitch Ingest Global RTMPS pronto!",
                                                    "Twitch Global RTMPS Ingest ready!");
             if (plat == L_PLAT_KICK)      return T("Copie a URL RTMPS e Chave no painel do Kick.",
                                                    "Copy RTMPS URL & Stream Key from Kick Dashboard.");
+            if (fps == 60)                return T("A 60 fps, prefira 10 Mb/s ou mais de envio.",
+                                                   "At 60 fps, 10 Mb/s or more of upload is best.");
             return T("Aceita rtmps:// (TLS) ou rtmp:// (TCP/OBS LAN).",
                      "Supports rtmps:// (TLS) or rtmp:// (TCP/OBS LAN).");
         case 24: case 25: return T("Servidor recusou a chave ou canal sem live ativa.",
@@ -380,7 +385,7 @@ static void draw_metric_box(UiGfx *u, int x, int y, int w, int h, const char *la
     ui_text_center_xy(u, FONT_MD, x + w / 2, y + 36, val_col, val);
 }
 
-void live_tab_draw(UiGfx *u, bool mic, const StudioConfig *cfg, int32_t peak) {
+void live_tab_draw(UiGfx *u, bool mic, const StudioConfig *cfg, int32_t peak, int fps) {
     char buf[140];
     unsigned plat = (unsigned)(cfg->live_platform >= 0 && cfg->live_platform < L_PLAT_COUNT ? cfg->live_platform : 0);
     bool has  = online && status.has_key;
@@ -404,9 +409,10 @@ void live_tab_draw(UiGfx *u, bool mic, const StudioConfig *cfg, int32_t peak) {
     const char *proto_lbl = (ep_ok && !ep_preview.use_tls) ? "RTMP" : "RTMPS";
     int rx_end = LC_X + LC_W - 24;
     int p1w = ui_text_width(u, FONT_XS, proto_lbl) + 22;
-    int p2w = ui_text_width(u, FONT_XS, "720p • 30 fps") + 22;
+    const char *mode_lbl = fps == 60 ? "720p • 60 fps" : "720p • 30 fps";
+    int p2w = ui_text_width(u, FONT_XS, mode_lbl) + 22;
     ui_draw_pill_h(u, rx_end - p1w, 107, 26, FONT_XS, proto_lbl, COL_SURFACE, COL_BORDER, COL_MUTED);
-    ui_draw_pill_h(u, rx_end - p1w - 8 - p2w, 107, 26, FONT_XS, "720p • 30 fps", COL_CYAN_DARK, ui_alpha(COL_CYAN, 150), COL_CYAN);
+    ui_draw_pill_h(u, rx_end - p1w - 8 - p2w, 107, 26, FONT_XS, mode_lbl, COL_CYAN_DARK, ui_alpha(COL_CYAN, 150), COL_CYAN);
 
     // 4 Platform Selector Pills (YouTube / Twitch / Kick / Custom RTMP)
     for (int i = 0; i < L_PLAT_COUNT; i++) {
@@ -531,8 +537,8 @@ void live_tab_draw(UiGfx *u, bool mic, const StudioConfig *cfg, int32_t peak) {
                 T("•  Funciona com headset USB/P2 OU somente som do jogo (sem microfone!).",
                   "•  Works with USB/3.5mm headset OR game audio only (no mic required!)."));
     ui_text_mid(u, FONT_SM, 64, 613, COL_DIM,
-                T("•  Buffer 1 MiB com áudio prioritário • Tolerância 45s para loadings.",
-                  "•  1 MiB audio-priority ring buffer • 45s loading-screen resilience."));
+                T("•  Fila com áudio prioritário • Tolerância de 45 s para loadings.",
+                  "•  Audio-priority queue • 45 s loading-screen resilience."));
 
     // -----------------------------------------------------------------------
     // RIGHT CARD: Session Status, Step Guide & 2x2 Telemetry Grid (762, 88, 494, 570)
@@ -562,7 +568,7 @@ void live_tab_draw(UiGfx *u, bool mic, const StudioConfig *cfg, int32_t peak) {
     ui_draw_pill_h(u, RC_X + RC_W - 24 - spw, 107, 26, FONT_XS, pill_txt, pill_bg, pill_bd, pill_fg);
 
     ui_text_clipped_mid(u, FONT_XL, 786, 162, 446, COL_WHITE, state_title());
-    ui_text_clipped_mid(u, FONT_SM, 786, 198, 446, COL_MUTED, detail(plat));
+    ui_text_clipped_mid(u, FONT_SM, 786, 198, 446, COL_MUTED, detail(plat, fps));
 
     ui_fill_rect(u, 786, 224, 446, 1, COL_BORDER);
 

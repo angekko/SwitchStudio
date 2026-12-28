@@ -126,11 +126,14 @@ static bool command(const char *cmd, int tx, const char *key, bool publish) {
     return ok;
 }
 
+static unsigned meta_fps = 30, meta_kbps = 4450;
+void rtmp_set_video_rate(unsigned fps, unsigned kbps) { meta_fps = fps; meta_kbps = kbps; }
+
 static bool metadata(void) {
     Amf a = {0};
     str(&a, "@setDataFrame"); str(&a, "onMetaData"); byte(&a, 3);
-    prop(&a, "width", 1280); prop(&a, "height", 720); prop(&a, "framerate", 30);
-    prop(&a, "videocodecid", 7); prop(&a, "videodatarate", 4450);
+    prop(&a, "width", 1280); prop(&a, "height", 720); prop(&a, "framerate", meta_fps);
+    prop(&a, "videocodecid", 7); prop(&a, "videodatarate", meta_kbps);
     prop(&a, "audiocodecid", 10); prop(&a, "audiodatarate", 128);
     prop(&a, "audiosamplerate", 48000); prop(&a, "audiosamplesize", 16);
     name(&a, "stereo"); byte(&a, 1); byte(&a, 1);

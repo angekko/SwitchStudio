@@ -95,7 +95,7 @@ size_t live_video_header(const uint8_t *sps, size_t ns, const uint8_t *pps,
 
 // O emissor junta estes 9 bytes à NAL sem o start code. PTS = DTS, sem B-frames.
 size_t live_video_prefix(uint8_t nal_type, size_t n, uint8_t *out) {
-    if ((nal_type != 1 && nal_type != 5) || !n || n > 0x54000-4) return 0;
+    if ((nal_type != 1 && nal_type != 5) || !n || n > 0x80000-4) return 0;
     out[0] = nal_type == 5 ? 0x17 : 0x27;
     out[1] = 1;
     out[2] = out[3] = out[4] = out[5] = 0;

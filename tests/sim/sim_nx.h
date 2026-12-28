@@ -15,7 +15,8 @@
 
 #undef L_SET // glibc macro that clashes with live_control.h
 
-#define SIM_SPEED 10ULL
+static uint64_t g_sim_speed = 10; // 60 fps scenarios run slower, so PC scheduling noise is not mistaken for lost pictures
+#define SIM_SPEED g_sim_speed
 
 static uint64_t sim_real_ns(void) {
     struct timespec ts;

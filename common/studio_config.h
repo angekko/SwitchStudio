@@ -10,6 +10,7 @@ extern "C" {
 #define STUDIO_DIR_CONFIG    "sdmc:/config/switchstudio"
 #define STUDIO_CONFIG_PATH   "sdmc:/config/switchstudio/config.ini"
 #define STUDIO_LOG_PATH      "sdmc:/config/switchstudio/status.log"
+#define STUDIO_REPORT_PATH   "sdmc:/config/switchstudio/capture_report.log"
 #define STUDIO_DIR_VIDEOS    "sdmc:/videos"
 #define STUDIO_DIR_OUTPUT    "sdmc:/videos/SwitchStudio"
 
