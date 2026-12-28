@@ -1,6 +1,6 @@
 .PHONY: all sysmodule app clean release test
 
-VERSION := 3.3.1
+VERSION := 3.4.0
 DIST    := release
 
 all: sysmodule app
@@ -20,6 +20,8 @@ test:
 	@rm -f /tmp/test_system_fps
 	@gcc -Wall -Wextra -Werror -Icommon tests/test_fps_setting.c -o /tmp/test_fps_setting && /tmp/test_fps_setting
 	@rm -f /tmp/test_fps_setting
+	@gcc -Wall -Wextra -Werror -Icommon tests/test_record_all.c -o /tmp/test_record_all && /tmp/test_record_all
+	@rm -f /tmp/test_record_all
 	@bash tests/sim/run.sh
 
 release: all
@@ -31,6 +33,8 @@ release: all
 	@cp sysmodule/toolbox.json   $(DIST)/sd/atmosphere/contents/420000000000c000/toolbox.json
 	@touch                       $(DIST)/sd/atmosphere/contents/420000000000c000/flags/boot2.flag
 	@cp app/SwitchStudio.nro     $(DIST)/sd/switch/SwitchStudio/SwitchStudio.nro
+	@gcc -Wall -Wextra -Werror -Icommon tools/record_all_files.c -o /tmp/record_all_files && /tmp/record_all_files $(DIST)/sd
+	@rm -f /tmp/record_all_files
 	@echo "Release staging tree ready in $(DIST)/sd/"
 
 clean:

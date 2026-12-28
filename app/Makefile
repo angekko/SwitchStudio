@@ -9,7 +9,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 APP_TITLE   := SwitchStudio
 APP_AUTHOR  := angekko
-APP_VERSION := 3.3.1
+APP_VERSION := 3.4.0
 
 TARGET      := SwitchStudio
 BUILD       := build

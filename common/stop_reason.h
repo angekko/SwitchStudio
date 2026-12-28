@@ -6,8 +6,8 @@
 // Unknown codes are returned unchanged, so nothing is ever hidden.
 static inline const char *stop_reason_text(const char *code, bool pt) {
     static const struct { const char *prefix, *pt, *en; } k_map[] = {
-        { "no_video_from_game",  "O jogo não liberou vídeo (comum em homebrews e ports)", "This title gives no video (common in homebrew and ports)" },
-        { "no_keyframe_from_game", "O vídeo do jogo não iniciou a tempo; tente de novo",  "The game video did not start in time; try again" },
+        { "no_video_from_game",  "Esta tela não liberou vídeo para gravar",                "This screen gave no video to record" },
+        { "no_keyframe_from_game", "O vídeo não iniciou a tempo; tente de novo",          "The video did not start in time; try again" },
         { "file_create_fail",    "Não foi possível criar o arquivo no microSD",            "Could not create the file on the microSD" },
         { "sd_write_error",      "Erro ao gravar no microSD",                              "microSD write error" },
         { "mkv_write_error",     "Erro ao gravar o vídeo",                                 "Video write error" },
@@ -18,9 +18,9 @@ static inline const char *stop_reason_text(const char *code, bool pt) {
         { "live_still_closing",  "A live anterior ainda está fechando; tente de novo",     "The previous live is still closing; try again" },
         { "grcd_open_fail",      "O gravador do sistema não respondeu",                    "The system recorder did not respond" },
         { "thread_start_partial","O módulo não iniciou por completo; reinicie o console",  "The module did not start fully; reboot the console" },
-        { "SAFE_MODE",           "Modo seguro neste boot; reinicie o console para voltar", "Safe mode for this boot; reboot to restore" },
+        { "SAFE_MODE",           "Modo seguro neste boot, sem Gravar Tudo; reinicie",        "Safe mode for this boot, Record Everything off; reboot" },
         { "user_",               "Parado por você",                                        "Stopped by you" },
-        { "started_by_",         "Gravando ou aguardando o jogo",                          "Recording or waiting for the game" },
+        { "started_by_",         "Gravando ou aguardando a imagem",                        "Recording or waiting for the picture" },
         { "boot",                "Nenhuma gravação desde que o console ligou",             "No recording since the console started" },
     };
     if (!code) return "";

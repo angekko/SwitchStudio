@@ -41,6 +41,7 @@ typedef struct {
     bool voice_pro_dsp;             // 80 Hz High-Pass (kills breath/plosives) + Soft Vocal Compressor
     bool dual_audio_track;          // Track 2 = Mixed, Track 3 = Isolated Mic Mono
     bool led_indicator;             // Right Joy-Con / Pro Controller HOME Blue LED
+    bool record_all;                // HOME, homebrew and menus too, not only games (see record_all.h)
     int auto_stop_idle_sec;         // Auto-save & stop if no frames for N sec (Sleep/Home)
     bool usb_mic_universal;         // Auto-unlock any UAC1 USB headset mic in usb:hs MITM
     uint16_t usb_mic_vid;           // Learned headset whose mic is not where the default rule expects (0 = none)

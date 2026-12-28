@@ -18,11 +18,12 @@
 #include "live.h"
 #include "mic_capture.h"
 #include "mkv_muxer.h"
+#include "record_all.h"
 #include "studio_config.h"
 #include "system_fps.h"
 #include "usbhs_mitm.h"
 
-#define STUDIO_VERSION "1.5.1"
+#define STUDIO_VERSION "1.6.0"
 #define STUDIO_BOOT_GUARD_PATH "sdmc:/config/switchstudio/boot_pending.flag"
 #define STUDIO_NO_MITM_PATH "sdmc:/config/switchstudio/no_usb_mitm.flag" // Create this empty file to rule out the USB MITM
 #ifndef STUDIO_FAT32_SPLIT_BYTES
@@ -118,6 +119,10 @@ static _Atomic bool g_live;
 static bool g_capture_ok;
 static uint64_t g_live_start_ms;
 static uint64_t g_video_ms;     // Timeline of the last picture received, stored or not (under g_mkv_mutex)
+static int64_t  g_audio_shift_us; // Added to the sound's clock when it does not follow the picture's (under g_mkv_mutex)
+static volatile uint32_t g_clock_resets;   // Times the recorder started again during a session (HOME <-> game)
+static uint64_t g_picture_at_ms;  // When the last picture got here (console time, under g_mkv_mutex)
+static uint32_t g_timeline;       // Changes whenever sound measured before no longer fits: new file, new clock (under g_mkv_mutex)
 static uint64_t g_audio_end_ms; // Where the sound already stored or sent ends (under g_mkv_mutex)
 
 static int16_t g_mic_tmp_mono[1024];
@@ -145,6 +150,8 @@ static uint64_t          g_disk_bytes = 0;
 static uint32_t          g_holes_card = 0;       // Picture gaps with the card busy most of the time
 
 // Dynamic SPS/PPS captured if game emits them (fallback to Switch defaults)
+static uint8_t g_file_sps[64], g_file_pps[64]; // What the open file was given (length 0 = the built-in ones)
+static size_t  g_file_sps_len, g_file_pps_len;
 static uint8_t g_dyn_sps[64];
 static size_t  g_dyn_sps_len = 0;
 static uint8_t g_dyn_pps[32];
@@ -192,9 +199,6 @@ static volatile uint32_t g_audio_gaps = 0;
 static volatile uint32_t g_audio_filled = 0;
 static volatile uint32_t g_mic_underruns = 0;
 static volatile uint64_t g_last_raw_ats_us = 0;
-static bool              g_audio_anchored = false;
-static uint64_t          g_audio_anchor_ms = 0;
-static uint64_t          g_audio_written_frames = 0;
 static volatile uint32_t g_cap_events_seen = 0;
 static volatile uint32_t g_combo_events_seen = 0;
 static volatile int32_t  g_mic_peak_session = 0;
@@ -328,6 +332,44 @@ static const char *state_name(int s) {
 // Console-wide facts that explain conflicts with other modules (read-only, no service kept open).
 static uint32_t g_ams_version = 0; // 0xMMmmpp, read once
 static char     g_boot_modules[640] = {0};
+static char     g_all_line[128] = "now=unknown"; // Is the console recording HOME, homebrew and menus? (see record_all.h)
+
+// The exact program running, by its build id. False when the system would not tell.
+static bool known_program(const char *name, u64 program_id, char hex[41], bool *known) {
+    u64 pid = 0;
+    s32 n = 0;
+    LoaderModuleInfo m[8];
+    memset(m, 0, sizeof(m));
+    if (R_FAILED(pmdmntGetProcessId(&pid, program_id)) || R_FAILED(ldrDmntGetProcessModuleInfo(pid, m, 8, &n))) return false;
+    for (s32 i = 0; i < n && i < 8; i++) {
+        *known = record_all_known(name, m[i].build_id);
+        if (!*known && i != 0) continue; // The first one is the program itself: it goes to the log when we do not know it
+        for (int k = 0; k < 20; k++) snprintf(hex + 2 * k, 3, "%02X", m[i].build_id[k]);
+        if (*known) break;
+    }
+    return n > 0;
+}
+
+// Atmosphere read the files when the console started, long before this module: what is there the first time is what is
+// in use. "grc" opens after this module, so ask again until the system tells (true).
+static bool check_record_all(void) {
+    static bool asked = false, files = false;
+    char grc[41] = "?", am[41] = "?";
+    bool grc_known = false, am_known = false, told = false;
+    if (!asked) files = g_fs_ok && record_all_files() == RECALL_ALL;
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        if (R_SUCCEEDED(ldrDmntInitialize())) {
+            told = known_program("grc", 0x0100000000000035ULL, grc, &grc_known) &
+                   known_program("am",  0x0100000000000023ULL, am,  &am_known);
+            ldrDmntExit();
+        }
+        pmdmntExit();
+    }
+    snprintf(g_all_line, sizeof(g_all_line), "now=%s grc=%s am=%s", !told ? "unknown" : !(grc_known && am_known) ? "unsupported" : files ? "on" : "off", grc, am);
+    if (!asked && g_fs_ok && !g_cfg.record_all && record_all_files() != RECALL_NONE) record_all_write(false); // Unzipping a new version brings them back: the user's choice wins
+    asked = true;
+    return told;
+}
 
 static void collect_boot_diag(void) {
     if (R_SUCCEEDED(splInitialize())) {
@@ -438,6 +480,7 @@ static void write_capture_report(bool was_live, int av_diff_ms, int idle_pct) {
     fprintf(f, "intervals: d60=%u d30=%u holes=%u grouped=%u busy_max_us=%u busy_long=%u audio_lost=%u audio_gaps=%u audio_filled=%u av_end_diff_ms=%d\n",
             (unsigned)c->d60, (unsigned)c->d30, (unsigned)c->holes, (unsigned)c->grouped, (unsigned)c->busy_max_us,
             (unsigned)c->busy_long, (unsigned)g_audio_lost, (unsigned)g_audio_gaps, (unsigned)g_audio_filled, av_diff_ms);
+    fprintf(f, "record_all: %s recorder_changes=%u sound_shift_ms=%d\n", g_all_line, (unsigned)g_clock_resets, (int)(g_audio_shift_us / 1000));
     fprintf(f, "card: ring_kb=%u peak_kb=%u slowest_write_ms=%u extra_mem_kb=%u core3_idle_pct=%d mic=%d stop=%s\n",
             (unsigned)(g_disk_ring_size / 1024), (unsigned)(g_disk_peak_fill / 1024), (unsigned)g_disk_slow_max_ms,
             (unsigned)(g_big_mem / 1024), idle_pct, g_rec_cfg.mic_enabled ? 1 : 0, g_last_stop_reason);
@@ -492,6 +535,7 @@ static void write_status_log(void) {
     fprintf(f, "sd_free_mb=%llu\n", (unsigned long long)free_mb);
     fprintf(f, "capture_setting: fps=%u bitrate=%u idr=%u extra_mem_kb=%u\n",
             (unsigned)g_sys_fps, (unsigned)g_sys_bitrate, (unsigned)g_sys_idr, (unsigned)(g_big_mem / 1024));
+    fprintf(f, "record_all: %s recorder_changes=%u\n", g_all_line, (unsigned)g_clock_resets);
     if (g_last_cap.frames) write_capture_line(f, &g_last_cap);
     fprintf(f, "triggers: capture_2x=%d (seen=%u) combo=%s (seen=%u)\n",
             g_cfg.trigger_capture_doubletap ? 1 : 0, (unsigned)g_cap_events_seen,
@@ -670,9 +714,6 @@ static void start_recording(const char *trigger_src) {
     g_audio_filled       = 0;
     g_mic_underruns      = 0;
     g_last_raw_ats_us    = 0;
-    g_audio_anchored     = false;
-    g_audio_anchor_ms    = 0;
-    g_audio_written_frames = 0;
     g_disk_peak_fill     = 0;
     g_disk_slow_max_ms   = 0;
     g_disk_busy_ticks    = 0;
@@ -691,6 +732,8 @@ static void start_recording(const char *trigger_src) {
     g_pts_offset_ms      = 0;
     g_video_ms           = 0;
     g_audio_end_ms       = 0;
+    g_audio_shift_us     = 0;
+    g_clock_resets       = 0;
     g_last_raw_vts_us   = 0;
     g_request_auto_stop = false;
     g_auto_stop_why[0]  = '\0';
@@ -1158,10 +1201,32 @@ static bool holds_second_unit(const uint8_t *p, size_t n) {
 
 // Under g_mkv_mutex. The recorder paused for long or reset its clock: go on right after what is already there,
 // picture or sound, so neither ever steps back.
-static void rejoin_timeline(u64 ts_us) {
+static bool rejoin_timeline(u64 ts_us) {
+    bool restarted = ts_us < g_last_raw_vts_us;
+    if (!restarted && ts_us <= g_last_raw_vts_us + 5000000ULL) return false;
     g_pts_offset_ms = g_video_ms + cap_stats_step_ms(&g_cap);
     if (g_audio_end_ms > g_pts_offset_ms) g_pts_offset_ms = g_audio_end_ms;
     g_base_ts_us = ts_us;
+    g_timeline++;
+    if (restarted) {
+        g_audio_shift_us = 0;
+        g_clock_resets++;
+    }
+    return restarted;
+}
+
+// The file describes its picture once, at the beginning. Another recorder with other headers needs another file.
+static bool headers_changed(void) {
+    const uint8_t *sps = g_file_sps_len ? g_file_sps : MKV_SWITCH_SPS, *pps = g_file_pps_len ? g_file_pps : MKV_SWITCH_PPS;
+    size_t ns = g_file_sps_len ? g_file_sps_len : sizeof(MKV_SWITCH_SPS), np = g_file_pps_len ? g_file_pps_len : sizeof(MKV_SWITCH_PPS);
+    return (g_dyn_sps_len >= 4 && (g_dyn_sps_len != ns || memcmp(g_dyn_sps, sps, ns) != 0)) ||
+           (g_dyn_pps_len >= 2 && (g_dyn_pps_len != np || memcmp(g_dyn_pps, pps, np) != 0));
+}
+static void keep_headers(void) {
+    g_file_sps_len = g_dyn_sps_len >= 4 ? g_dyn_sps_len : 0;
+    g_file_pps_len = g_dyn_pps_len >= 2 ? g_dyn_pps_len : 0;
+    memcpy(g_file_sps, g_dyn_sps, g_file_sps_len);
+    memcpy(g_file_pps, g_dyn_pps, g_file_pps_len);
 }
 
 // Under g_mkv_mutex. `lost` is the recorder's own count since the previous picture.
@@ -1175,6 +1240,7 @@ static void count_picture(u64 ts_us, u32 size, bool idr, u32 lost, u64 busy_us) 
     last_tick = tick;
     last_card = card;
     g_cap.lost += lost;
+    g_picture_at_ms = now_ms();
     if (busy_us > g_cap.busy_max_us) g_cap.busy_max_us = busy_us > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)busy_us;
     if (busy_us > 12000) g_cap.busy_long++;
 }
@@ -1275,10 +1341,9 @@ static void video_thread_func(void *arg) {
                     mic_ring_trim(&g_mic,2048);
                     g_base_ts_us=ts_us;
                     g_pts_offset_ms=0;
-                    g_audio_anchored=false;
-                    g_audio_written_frames=0;
-                } else if (ts_us<g_base_ts_us || ts_us>g_last_raw_vts_us+5000000ULL) {
-                    rejoin_timeline(ts_us);
+                    g_timeline++;
+                } else if (rejoin_timeline(ts_us) && !is_idr) {
+                    skipping=true; // Its keyframe went by before we got here
                 }
                 g_last_raw_vts_us=ts_us;
                 g_video_ms=g_pts_offset_ms+(ts_us-g_base_ts_us)/1000;
@@ -1309,6 +1374,7 @@ static void video_thread_func(void *arg) {
                 if (mkv_open(&g_mkv, g_cur_file, g_mkv_io_buf, sizeof(g_mkv_io_buf),
                              g_rec_cfg.dual_audio_track,
                              sps, g_dyn_sps_len, pps, g_dyn_pps_len, 1280, 720)) {
+                    keep_headers();
                     disk_queue_attach(g_mkv.fp);
                     mkv_set_async_writer(&g_mkv, disk_queue_write, disk_queue_flush_sync, NULL);
                     if (__atomic_load_n(&g_mic_active, __ATOMIC_ACQUIRE)) {
@@ -1317,9 +1383,7 @@ static void video_thread_func(void *arg) {
                     g_base_ts_us           = ts_us;
                     g_pts_offset_ms        = 0;
                     g_last_raw_vts_us      = ts_us;
-                    g_audio_anchored       = false;
-                    g_audio_anchor_ms      = 0;
-                    g_audio_written_frames = 0;
+                    g_timeline++;
                     count_picture(ts_us, sz, true, 0, 0);
                     lost = 0;
                     first = false;
@@ -1346,15 +1410,14 @@ static void video_thread_func(void *arg) {
             if (g_mkv.is_open && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
                 // Seamless loading-screen / applet / clock-reset continuity:
                 // Never kill a recording if grc:d pauses >5s or resets ts_us across a scene load!
-                if (ts_us < g_base_ts_us || ts_us > g_last_raw_vts_us + 5000000ULL) {
-                    rejoin_timeline(ts_us);
-                }
+                bool restarted = rejoin_timeline(ts_us);
+                if ((restarted || headers_changed()) && !is_idr) skipping = true; // Its keyframe went by before we got here
                 g_last_raw_vts_us = ts_us;
                 count_picture(ts_us, sz, is_idr, lost, busy_us);
                 lost = 0;
 
                 // FAT32 4 GB safety: seamlessly split to a fresh .mkv on the next IDR keyframe at ~3.63 GB!
-                if (is_idr && g_mkv.bytes_written >= STUDIO_FAT32_SPLIT_BYTES) {
+                if (is_idr && (g_mkv.bytes_written >= STUDIO_FAT32_SPLIT_BYTES || headers_changed())) {
                     g_mkv.frame_ms = cap_stats_step_ms(&g_cap);
                     mkv_close(&g_mkv);
                     if (g_disk_err || g_disk_too_slow) request_auto_stop(disk_fail_reason()); // The next file clears these
@@ -1366,14 +1429,13 @@ static void video_thread_func(void *arg) {
                     if (mkv_open(&g_mkv, g_cur_file, g_mkv_io_buf, sizeof(g_mkv_io_buf),
                                  g_rec_cfg.dual_audio_track,
                                  sps, g_dyn_sps_len, pps, g_dyn_pps_len, 1280, 720)) {
+                        keep_headers();
                         disk_queue_attach(g_mkv.fp);
                         mkv_set_async_writer(&g_mkv, disk_queue_write, disk_queue_flush_sync, NULL);
                         g_base_ts_us           = ts_us;
                         g_pts_offset_ms        = 0;
                         g_audio_end_ms         = 0;
-                        g_audio_anchored       = false;
-                        g_audio_anchor_ms      = 0;
-                        g_audio_written_frames = 0;
+                        g_timeline++;
                         g_session_highlights   = 0;
                     } else {
                         request_auto_stop_create_failed(errno);
@@ -1397,7 +1459,8 @@ static void video_thread_func(void *arg) {
 }
 
 // Helper: pulls `chunk` samples from live mic, mixes with `game_pcm`, and writes seamlessly to MKV.
-static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts_ms) {
+// False: the timeline it was measured on is gone (new file or new clock), and the sound with it.
+static bool emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts_ms, uint32_t timeline) {
     const int16_t *mic_ptr = NULL;
     if (__atomic_load_n(&g_mic_active, __ATOMIC_ACQUIRE)) {
         size_t got = mic_ring_read(&g_mic, g_mic_tmp_mono, chunk);
@@ -1425,6 +1488,10 @@ static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts
                          g_rec_cfg.dual_audio_track ? g_mic_iso_mono : NULL);
 
     mutexLock(&g_mkv_mutex);
+    if (timeline != g_timeline) {
+        mutexUnlock(&g_mkv_mutex);
+        return false;
+    }
     g_audio_end_ms = pts_ms + (chunk * 1000ULL + 47999ULL) / 48000ULL;
     if (g_live && __atomic_load_n(&g_want_record,__ATOMIC_ACQUIRE)) {
         yt_audio(g_mix_out_stereo,chunk,pts_ms);
@@ -1438,6 +1505,7 @@ static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts
         }
     }
     mutexUnlock(&g_mkv_mutex);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,9 +1515,14 @@ static void emit_audio_chunk(const int16_t *game_pcm, size_t chunk, uint64_t pts
 static void audio_thread_func(void *arg) {
     (void)arg;
     bool first = true; // The first count covers the idle time before the recording
+    uint32_t timeline = 0;     // The one the next two were measured on; another one = start from its picture
+    uint64_t anchor_ms = 0, written_frames = 0;
+    unsigned astray = 0;       // Packets in a row whose clock makes no sense next to the picture's...
+    uint32_t astray_on = 0;    // ...on this timeline
     while (g_running) {
         if (!__atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE)) {
             first = true;
+            astray = 0;
             eventWait(&g_start_event, 100000000ULL);
             continue;
         }
@@ -1481,26 +1554,57 @@ static void audio_thread_func(void *arg) {
         mutexLock(&g_mkv_mutex);
         uint64_t base_us = g_base_ts_us;
         uint64_t off_ms  = g_pts_offset_ms;
+        uint64_t end_ms  = g_audio_end_ms;
+        uint32_t current = g_timeline;
+        uint64_t pic_ms  = g_video_ms;
+        int64_t  shift   = g_audio_shift_us;
+        bool     flowing = now_ms() - g_picture_at_ms < 300;
         bool     open_ok = g_live || g_mkv.is_open;
         mutexUnlock(&g_mkv_mutex);
 
-        if (!open_ok || ts_us < base_us) {
-            continue; // Pre-IDR or pre-reanchor audio frame
+        if (!open_ok) continue;
+
+        // The recorder starts again when the console goes from the HOME menu to a game or back, and its clock with it.
+        // Picture and sound get here through different threads, so for a moment one may still follow the old clock:
+        // that sound has no place in the file. If they never agree again, tie the sound to where the file is now.
+        {
+            int64_t pts = (int64_t)off_ms + ((int64_t)ts_us + shift - (int64_t)base_us) / 1000;
+            int64_t pic = (int64_t)pic_ms, end = (int64_t)end_ms;
+            // The first sound of a timeline must be where the picture is. After that only a long pause is a leap: the
+            // picture joins those (see rejoin_timeline), so the sound waits for it.
+            bool leap = timeline != current ? pts > pic + 150 : pts > end + 5000 && pts > pic + 500;
+            if ((int64_t)ts_us + shift < (int64_t)base_us || pts + 250 < end || // Before this part of the file, or a step back
+                leap || (flowing && pts + 1000 < pic)) {                        // Ahead of the picture, or left behind by it
+                if (astray_on != current) astray = 0;
+                astray_on = current;
+                if (flowing) astray++;
+                if (!flowing || astray < 47) continue; // 1 s of sound next to a moving picture
+                uint64_t here = pic_ms > end_ms ? pic_ms : end_ms;
+                shift = (int64_t)base_us + ((int64_t)here - (int64_t)off_ms) * 1000 - (int64_t)ts_us;
+                mutexLock(&g_mkv_mutex);
+                bool moved = g_timeline != current; // The picture found its new place meanwhile: look again
+                if (!moved) g_audio_shift_us = shift;
+                mutexUnlock(&g_mkv_mutex);
+                if (moved) continue;
+            }
+            astray = 0;
         }
+        const u64 raw_us = ts_us;
+        ts_us = (u64)((int64_t)ts_us + shift);
 
         // Track raw grc:d drops (for diagnostics)
-        if (g_last_raw_ats_us > 0 && ts_us > g_last_raw_ats_us + 12000ULL) {
+        if (g_last_raw_ats_us > 0 && raw_us > g_last_raw_ats_us + 12000ULL) {
             g_audio_gaps++;
         }
 
         uint64_t actual_pts_ms = off_ms + (ts_us - base_us) / 1000ULL;
 
-        if (!g_audio_anchored) {
-            g_audio_anchored       = true;
-            g_audio_anchor_ms      = actual_pts_ms;
-            g_audio_written_frames = 0;
+        if (timeline != current) {
+            timeline       = current;
+            anchor_ms      = actual_pts_ms;
+            written_frames = 0;
         } else {
-            uint64_t expected_ms = g_audio_anchor_ms + (g_audio_written_frames * 1000ULL) / 48000ULL;
+            uint64_t expected_ms = anchor_ms + (written_frames * 1000ULL) / 48000ULL;
             if (actual_pts_ms > expected_ms + 15ULL) {
                 uint64_t gap_ms = actual_pts_ms - expected_ms;
                 if (gap_ms <= 500ULL) {
@@ -1508,21 +1612,19 @@ static void audio_thread_func(void *arg) {
                     // Eliminates every silent hole in VLC/Windows/Premiere!
                     uint64_t miss_pkts = (gap_ms + 10ULL) / 21ULL;
                     if (miss_pkts > 20ULL) miss_pkts = 20ULL;
+                    bool gone = false;
                     for (uint64_t f = 0; f < miss_pkts && __atomic_load_n(&g_want_record, __ATOMIC_ACQUIRE); f++) {
-                        uint64_t fill_pts = g_audio_anchor_ms + (g_audio_written_frames * 1000ULL) / 48000ULL;
-                        emit_audio_chunk(g_zero_game_stereo, 1024, fill_pts);
-                        g_audio_written_frames += 1024ULL;
+                        uint64_t fill_pts = anchor_ms + (written_frames * 1000ULL) / 48000ULL;
+                        if (!emit_audio_chunk(g_zero_game_stereo, 1024, fill_pts, timeline)) { gone = true; break; }
+                        written_frames += 1024ULL;
                         g_audio_filled++;
                     }
+                    if (gone) continue;
                 } else {
                     // Long loading-screen pause (>500 ms) -> cleanly re-anchor audio clock to video!
-                    g_audio_anchor_ms      = actual_pts_ms;
-                    g_audio_written_frames = 0;
+                    anchor_ms      = actual_pts_ms;
+                    written_frames = 0;
                 }
-            } else if (expected_ms > actual_pts_ms + 250ULL) {
-                // Video clock re-anchored backwards -> re-sync cleanly
-                g_audio_anchor_ms      = actual_pts_ms;
-                g_audio_written_frames = 0;
             }
         }
 
@@ -1533,12 +1635,12 @@ static void audio_thread_func(void *arg) {
         while (off < total_frames) {
             size_t chunk = total_frames - off;
             if (chunk > 1024) chunk = 1024;
-            uint64_t pkt_pts = g_audio_anchor_ms + (g_audio_written_frames * 1000ULL) / 48000ULL;
-            emit_audio_chunk(game_src + off * 2, chunk, pkt_pts);
-            g_audio_written_frames += (uint64_t)chunk;
+            uint64_t pkt_pts = anchor_ms + (written_frames * 1000ULL) / 48000ULL;
+            if (!emit_audio_chunk(game_src + off * 2, chunk, pkt_pts, timeline)) break;
+            written_frames += (uint64_t)chunk;
             off += chunk;
         }
-        g_last_raw_ats_us = ts_us + ((uint64_t)total_frames * 1000000ULL) / 48000ULL;
+        g_last_raw_ats_us = raw_us + ((uint64_t)total_frames * 1000000ULL) / 48000ULL;
     }
 }
 
@@ -1593,6 +1695,12 @@ int main(int argc, char **argv) {
             usbhs_mitm_clear_future_only();
             remove(STUDIO_BOOT_GUARD_PATH);
             snprintf(g_last_stop_reason, sizeof(g_last_stop_reason), "SAFE_MODE_BOOTLOOP_PREVENTED");
+            if (record_all_files() != RECALL_NONE) { // It changes how the console starts: leave it out until the user asks again
+                studio_config_load(&g_cfg);
+                g_cfg.record_all = false;
+                studio_config_save(&g_cfg);
+                record_all_write(false);
+            }
             studio_config_defaults(&g_cfg);
             write_status_log();
             while (g_running) {
@@ -1698,6 +1806,8 @@ int main(int argc, char **argv) {
     uint64_t last_led_refresh_ms = 0;
     uint64_t last_disk_check_ms = 0;
     uint64_t last_cmd_check_ms = 0;
+    uint64_t all_asked_ms = 0;
+    bool all_told = false;
     uint64_t live_hold=0, live_log=0;
     bool live_fired=false;
     unsigned prev_live_state=0;
@@ -1711,7 +1821,13 @@ int main(int argc, char **argv) {
             if (g_fs_ok) remove(STUDIO_BOOT_GUARD_PATH);
             yt_setup(g_disk_ring);
             collect_boot_diag();
+            all_told = check_record_all();
+            all_asked_ms = t_now;
             write_status_log();
+        }
+        if (boot_guard_cleared && !all_told && !g_want_record && t_now - all_asked_ms >= 1000ULL) {
+            all_asked_ms = t_now;
+            if ((all_told = check_record_all())) write_status_log();
         }
         if (boot_guard_cleared) yt_control(g_want_record);
         learn_usb_mic();

@@ -9,7 +9,7 @@
 **Zero PC · Zero Placa de Captura · Zero OBS**
 
 [![Build SwitchStudio](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml/badge.svg)](https://github.com/angekko/SwitchStudio/actions/workflows/build.yml)
-![Versão](https://img.shields.io/badge/vers%C3%A3o-v3.3.1%20%2F%20sys--studio%20v1.5.1-00d8ff?style=flat)
+![Versão](https://img.shields.io/badge/vers%C3%A3o-v3.4.0%20%2F%20sys--studio%20v1.6.0-00d8ff?style=flat)
 ![Plataforma](https://img.shields.io/badge/plataforma-Nintendo%20Switch%20(Atmosph%C3%A8re)-e60012?style=flat)
 ![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-green?style=flat)
 
@@ -25,17 +25,17 @@ O **SwitchStudio** transforma o seu Nintendo Switch (com Atmosphère CFW) em um 
 
 Grave horas de gameplay em 720p a 30 ou 60 fps com áudio em duas trilhas direto no microSD, OU faça **live stream direto do Switch pelo Wi-Fi** para **YouTube, Twitch, Kick ou servidor RTMP/RTMPS personalizado** — com a sua voz no headset USB ou somente com o som do jogo, **sem PC, sem placa de captura e sem OBS**.
 
-## Capturas de tela no Nintendo Switch OLED
+## Capturas de tela
 
-Na aba **Studio**, você pode testar o microfone, equilibrar o volume da voz e do jogo e escolher quanto o som do jogo diminui quando você fala.
+A aba **Gravar** mostra primeiro o atalho e as opções principais; descendo, ficam som, voz e o resto. Nela você pode testar o microfone, equilibrar o volume da voz e do jogo e escolher quanto o som do jogo diminui quando você fala.
 
-[![Aba Studio com monitoramento do microfone, ganho de voz, volume do jogo e redução automática de volume](docs/screenshots/studio.jpg)](docs/screenshots/studio.jpg)
+[![Aba Gravar com o atalho L + R + ↑, quadros por segundo, Gravar Tudo e opções do microfone](docs/screenshots/record.jpg)](docs/screenshots/record.jpg)
 
 | Live · YouTube, Twitch, Kick e RTMP personalizado | System · Atalhos e diagnóstico de áudio |
 | :---: | :---: |
-| [![Aba Live com o YouTube selecionado e a transmissão encerrada após uma pausa na captura](docs/screenshots/live.jpg)](docs/screenshots/live.jpg) | [![Aba System com atalhos do controle, estado da última sessão e diagnóstico do microfone](docs/screenshots/system.jpg)](docs/screenshots/system.jpg) |
+| [![Aba Live com as plataformas, a chave de transmissão e o botão Preparar live](docs/screenshots/live.jpg)](docs/screenshots/live.jpg) | [![Aba System com atalhos do controle, estado da última sessão e diagnóstico do microfone](docs/screenshots/system.jpg)](docs/screenshots/system.jpg) |
 
-*Na imagem da aba Live, a captura do jogo ficou pausada por mais de 45 segundos e o SwitchStudio encerrou a transmissão (`E44`).*
+*Gravar e Live: telas da v3.4.0 desenhadas no PC pelo próprio código do aplicativo; no console a letra é um pouco diferente. System: v3.2.0 em um Switch OLED.*
 
 ### Principais Recursos
 
@@ -54,10 +54,12 @@ Na aba **Studio**, você pode testar o microfone, equilibrar o volume da voz e d
 
 ## Instalação (30 Segundos)
 
-1. Baixe o arquivo **`SwitchStudio-v3.3.1.zip`** mais recente na aba [Releases](https://github.com/angekko/SwitchStudio/releases).
+1. Baixe o arquivo **`SwitchStudio-v3.4.0.zip`** mais recente na aba [Releases](https://github.com/angekko/SwitchStudio/releases).
 2. Extraia tudo direto na **raiz do cartão microSD**:
    ```text
    sdmc:/
+   ├── atmosphere/exefs_patches/SwitchStudio/
+   │   └── (2 × .ips)
    ├── atmosphere/contents/420000000000c000/
    │   ├── exefs.nsp
    │   ├── mitm.lst
@@ -70,7 +72,7 @@ Na aba **Studio**, você pode testar o microfone, equilibrar o volume da voz e d
 4. Abra o **SwitchStudio** pelo Homebrew Menu!
 
 > **Validado em hardware real:** Nintendo Switch OLED — Horizon OS 23.5.0 + Atmosphère CFW.  
-> **Nota:** o SwitchStudio utiliza o pipeline nativo de captura de jogos (`grc:d`). O menu HOME e jogos que bloqueiam o botão Capture do sistema não entregam vídeo ao `grc:d`.
+> **Nota:** o SwitchStudio usa o gravador do próprio console (`grc:d`). No sistema 23.5.0 ele grava tudo o que aparece na TV: jogos, menu HOME, homebrew e configurações. Em outras versões do sistema, grava só os jogos (veja [Gravar Tudo](#4-gravar-tudo-ligado-de-fábrica)).
 
 ---
 
@@ -100,21 +102,30 @@ Na aba **Studio**, você pode testar o microfone, equilibrar o volume da voz e d
 Os vídeos ficam salvos em `sdmc:/videos/SwitchStudio/rec_YYYYMMDD_HHMMSS.mkv` (~48 MB/min com 2 trilhas a 30 fps, ~70 MB/min a 60 fps) e podem ser assistidos direto na aba **Gravações**!
 
 ### 3. 60 fps (opcional)
-1. Na aba **Estúdio**, mude **Quadros por Segundo** para **60 fps**.
+1. Na aba **Gravar**, mude **Quadros por Segundo** para **60 fps**.
 2. **Reinicie o console.** O sistema só lê essa escolha ao ligar. Para voltar, escolha **30 fps** e reinicie.
 
 Bom saber:
 * A escolha muda o gravador do próprio sistema, então vale também para o botão Capture: o clipe fica com menos de 30 s e o Álbum mostra o dobro da duração.
 * Jogos pesados podem ficar um pouco mais lentos. Jogos que rodam a 30 fps não ganham nada.
-* Live a 60 fps pede uns 10 Mb/s de envio. A Twitch recomenda até 6 Mb/s, então lá 30 fps é mais seguro. A live a 60 fps ainda não foi testada em um console.
+* Live a 60 fps pede uns 10 Mb/s de envio. A Twitch recomenda até 6 Mb/s, então lá 30 fps é mais seguro. Na única live a 60 fps medida em um console até agora, parte dos quadros se perdeu (média de uns 50 fps), então use 30 fps quando a live for importante.
 * O app mexe só em três linhas de `/atmosphere/config/system_settings.ini` (e de `cfw_system_settings.ini`, se o seu pacote tiver) e guarda o original em `/config/switchstudio/`.
 * A aba **Sistema** mostra os quadros por segundo e os quadros perdidos da última sessão. Os detalhes ficam em `/config/switchstudio/capture_report.log`.
+
+### 4. Gravar Tudo (ligado de fábrica)
+Não precisa configurar nada: depois do primeiro reinício, `L + R + ↑` também funciona no menu HOME, nos homebrews e nas configurações, e a gravação continua quando você abre ou fecha um jogo. Para gravar só os jogos, desligue **Gravar Tudo** na aba **Gravar** e reinicie.
+
+Bom saber:
+* **Tudo o que está na TV entra no vídeo e na live:** avisos, nomes de amigos e o que você digitar. Coloque a chave da live antes de começar.
+* Os clipes de 30 segundos do botão Capture também passam a mostrar os menus.
+* Funciona no sistema **23.5.0**. Em outra versão, a opção avisa que ainda não está disponível e o resto funciona como antes. Depois de atualizar o sistema, procure uma versão nova do SwitchStudio.
+* Nada do sistema é modificado no disco. Dois arquivos pequenos em `/atmosphere/exefs_patches/SwitchStudio/` mudam poucas instruções na memória quando o console liga, e só nos programas exatos para os quais foram feitos. Se o console não ligar depois de copiá-los, apague essa pasta do cartão pelo PC.
 
 ---
 
 ## Problemas Comuns
 
-* **A gravação não começa (LED de erro depois de uns 20 s):** o programa aberto não libera vídeo para o sistema. É o caso de homebrews, de muitos ports e de jogos que bloqueiam o botão Capture. A aba **System** mostra o motivo da última parada.
+* **A gravação não começa (LED de erro depois de uns 20 s):** a tela aberta não libera vídeo para o sistema. Com **Gravar Tudo** desligado ou indisponível, é o caso do menu HOME, de homebrews, de muitos ports e de jogos que bloqueiam o botão Capture. A aba **System** mostra o motivo da última parada.
 * **O microfone de um headset sem fio (adaptador USB) não aparece:** se o `status.log` mostrar `REPLUG_HEADSET`, tire e recoloque o adaptador uma vez; o SwitchStudio já aprendeu onde fica o microfone dele. Fones Bluetooth não são suportados.
 * **Outros homebrews fecham com o módulo ligado:** crie o arquivo vazio `sdmc:/config/switchstudio/no_usb_mitm.flag` e reinicie. Isso desliga só a parte do microfone USB; gravação e live continuam. Depois abra uma [issue](https://github.com/angekko/SwitchStudio/issues) dizendo se resolveu, com o `sdmc:/config/switchstudio/status.log` e o relatório mais recente de `sdmc:/atmosphere/crash_reports/`.
 

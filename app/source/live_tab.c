@@ -1,6 +1,7 @@
 #include "live_tab.h"
 #include "i18n.h"
 #include "live_control.h"
+#include "ui_list.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -76,8 +77,8 @@ static const char *update(unsigned op, unsigned plat, const char *key, const cha
     if (status.result) return T("Confira a chave de transmissão.",
                                 "Please check your stream key.");
     switch (op) {
-        case L_SET:        return T("Chave salva na RAM! Aperte X para preparar.",
-                                    "Stream key in RAM! Press X to arm Live.");
+        case L_SET:        return T("Chave guardada! Aperte X para preparar.",
+                                    "Key ready! Press X to arm the live.");
         case L_CLEAR:      return T("Chave removida da memória.",
                                     "Stream key cleared from RAM.");
         case L_SET_TARGET: return T("Plataforma / servidor atualizado!",
@@ -91,52 +92,45 @@ static const char *update(unsigned op, unsigned plat, const char *key, const cha
     }
 }
 
-// Unified layout coordinates matching Estúdio / Gravações / Sistema (y=88, h=570, r=16)
-#define LC_X      24
-#define LC_Y      88
-#define LC_W     720
-#define LC_H     570
+// On the left, the shortcut and what is going on. On the right, the list: what it takes to go live first, details below.
+enum { ROW_PLATFORM, ROW_SERVER, ROW_KEY, ROW_ARM, ROW_TEST, ROW_SOUND, ROW_QUALITY, ROW_OFFICIAL, ROW_PROGRESS, ROW_LOADING, ROW_CLEAR, ROW_COUNT };
 
-#define RC_X     762
-#define RC_Y      88
-#define RC_W     494
-#define RC_H     570
+#define ROW_X    456
+#define ROW_W    768
+#define PILL_W   176
+#define PILL_GAP   8
+#define PILL_X   (ROW_X + 20)
+#define STOP_X    48
+#define STOP_Y   592
+#define STOP_W   352
+#define STOP_H    46
 
-#define PLAT_Y   150
-#define PLAT_H    34
-#define PLAT_X0   48
-#define PLAT_W   162
-#define PLAT_GAP   8
+static UiList g_rows = { .x = ROW_X, .y = 100, .w = ROW_W, .h = 546 };
+static int    g_row  = -1; // The one in focus
 
-#define URL_X     48
-#define URL_Y    210
-#define URL_W    672
-#define URL_H     42
-
-#define KEY_X     48
-#define KEY_Y    278
-#define KEY_W    516
-#define KEY_H     48
-
-#define CLR_X    576
-#define CLR_Y    278
-#define CLR_W    144
-#define CLR_H     48
-
-#define BTN_LIVE_X   48
-#define BTN_LIVE_Y  462
-#define BTN_LIVE_W  328
-#define BTN_LIVE_H   54
-
-#define BTN_TEST_X  392
-#define BTN_TEST_Y  462
-#define BTN_TEST_W  328
-#define BTN_TEST_H   54
-
-#define BTN_STOP_X  786
-#define BTN_STOP_Y  588
-#define BTN_STOP_W  446
-#define BTN_STOP_H   46
+static int row_h(int i, unsigned plat) {
+    switch (i) {
+        case ROW_PLATFORM: return 108;
+        case ROW_SERVER:   return live_platform_needs_url(plat) ? 76 : 0; // Only when the person has to type it
+        case ROW_OFFICIAL: return live_platform_needs_url(plat) ? 0 : 60;
+        case ROW_KEY:      return 76;
+        case ROW_ARM:      return 68;
+        default:           return 60;
+    }
+}
+static int row_y(int i, unsigned plat) { // ROW_COUNT gives the end of the list
+    int y = 46;
+    for (int k = 0; k < i; k++) {
+        int h = row_h(k, plat);
+        if (h) y += h + (k < ROW_TEST ? 8 : 2);
+        if (k == ROW_TEST) y += 60; // "Details"
+    }
+    return y;
+}
+static int row_at(int y, unsigned plat) {
+    for (int i = 0; i < ROW_COUNT; i++) if (y >= row_y(i, plat) && y < row_y(i, plat) + row_h(i, plat)) return i;
+    return -1;
+}
 
 static void trim_str(char *buf, char **out_start, size_t *out_len) {
     char *s = buf;
@@ -147,48 +141,60 @@ static void trim_str(char *buf, char **out_start, size_t *out_len) {
     *out_len = l;
 }
 
-const char *live_tab_input(u64 down, bool tap, int x, int y, bool poll, bool mic,
+const char *live_tab_input(u64 down, bool up, bool dn, bool touching, int edge, int x, int y, bool poll, bool mic,
                            StudioConfig *cfg, bool *cfg_changed) {
     if (cfg_changed) *cfg_changed = false;
     unsigned plat = (unsigned)(cfg->live_platform >= 0 && cfg->live_platform < L_PLAT_COUNT ? cfg->live_platform : 0);
 
     if (poll) update(L_QUERY, plat, NULL, cfg->live_custom_url);
+    if (g_row < 0) g_row = status.has_key ? ROW_ARM : ROW_KEY; // What is missing to go live
 
-    // Switch streaming platform with Left / Right or tapping platform pills
-    int new_plat = -1;
-    if (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) {
-        new_plat = ((int)plat - 1 + L_PLAT_COUNT) % L_PLAT_COUNT;
-    } else if (down & (HidNpadButton_Right | HidNpadButton_StickLRight)) {
-        new_plat = ((int)plat + 1) % L_PLAT_COUNT;
-    } else if (tap && y >= PLAT_Y && y < PLAT_Y + PLAT_H) {
-        for (int i = 0; i < L_PLAT_COUNT; i++) {
-            int px = PLAT_X0 + i * (PLAT_W + PLAT_GAP);
-            if (ui_pt_in_rect(x, y, px, PLAT_Y, PLAT_W, PLAT_H)) {
-                new_plat = i;
-                break;
-            }
+    if (up || dn) {
+        const int from = g_row;
+        do g_row += dn ? 1 : -1; while (g_row >= 0 && g_row < ROW_COUNT && !row_h(g_row, plat));
+        if (g_row < 0 || g_row >= ROW_COUNT) g_row = from; // The end
+        ui_list_show(&g_rows, row_y(g_row, plat), row_h(g_row, plat));
+    }
+
+    // What to do now: the button of the row, A on the row in focus, or a tap on it
+    int act = -1, new_plat = -1;
+    if (down & HidNpadButton_A)     act = g_row;
+    if (down & HidNpadButton_X)     act = ROW_ARM;
+    if (down & HidNpadButton_Y)     act = ROW_TEST;
+    if (down & HidNpadButton_Minus) act = ROW_CLEAR;
+    if ((down & HidNpadButton_ZL) && live_platform_needs_url(plat)) act = ROW_SERVER;
+    if (ui_list_touch(&g_rows, touching, edge, x, y) == UI_TOUCH_TAP) {
+        int row = row_at(ui_list_touched(&g_rows), plat);
+        if (row >= 0) g_row = row;
+        if (row == ROW_PLATFORM) {
+            int i = (g_rows.sx - PILL_X) / (PILL_W + PILL_GAP);
+            if (g_rows.sx >= PILL_X && i < L_PLAT_COUNT) new_plat = i;
+        } else {
+            act = row;
         }
     }
+
+    if (down & (HidNpadButton_Left | HidNpadButton_StickLLeft))        new_plat = ((int)plat - 1 + L_PLAT_COUNT) % L_PLAT_COUNT;
+    else if ((down & (HidNpadButton_Right | HidNpadButton_StickLRight)) || act == ROW_PLATFORM) new_plat = ((int)plat + 1) % L_PLAT_COUNT;
     if (new_plat >= 0 && new_plat != (int)plat) {
         cfg->live_platform = new_plat;
         if (cfg_changed) *cfg_changed = true;
+        if (g_row == ROW_SERVER || g_row == ROW_OFFICIAL) g_row = ROW_PLATFORM; // That row may be gone
         return update(L_SET_TARGET, (unsigned)new_plat, NULL, cfg->live_custom_url);
     }
 
-    if ((down & HidNpadButton_B) || (tap && ui_pt_in_rect(x, y, BTN_STOP_X, BTN_STOP_Y, BTN_STOP_W, BTN_STOP_H))) {
+    if ((down & HidNpadButton_B) || (edge > 0 && ui_pt_in_rect(x, y, STOP_X, STOP_Y, STOP_W, STOP_H))) {
         return update(L_CANCEL, plat, NULL, NULL);
     }
 
-    if ((down & HidNpadButton_Minus) || (tap && ui_pt_in_rect(x, y, CLR_X, CLR_Y, CLR_W, CLR_H))) {
+    if (act == ROW_CLEAR) {
         key_len_hint = 0;
         key_dash_hint = 0;
         return update(L_CLEAR, plat, NULL, NULL);
     }
 
-    // Edit Server URL for Kick / Custom RTMP(S) via [ZL] or touching URL box
-    bool edit_url = live_platform_needs_url(plat) &&
-                    ((down & HidNpadButton_ZL) || (tap && ui_pt_in_rect(x, y, URL_X, URL_Y, URL_W, URL_H)));
-    if (edit_url) {
+    // The server of Kick / Custom RTMP(S)
+    if (act == ROW_SERVER) {
         SwkbdConfig kbd;
         if (R_FAILED(swkbdCreate(&kbd, 0))) return T("Erro ao abrir teclado.", "Failed to open keyboard.");
         swkbdConfigMakePresetDefault(&kbd);
@@ -225,8 +231,8 @@ const char *live_tab_input(u64 down, bool tap, int x, int y, bool poll, bool mic
         return NULL;
     }
 
-    // Enter Stream Key (RAM-only, visible QWERTY) via [A] or touching Key box
-    if ((down & HidNpadButton_A) || (tap && ui_pt_in_rect(x, y, KEY_X, KEY_Y, KEY_W, KEY_H))) {
+    // The stream key: RAM only, typed on a visible keyboard
+    if (act == ROW_KEY) {
         if (!online) return T("Aguarde a inicialização do módulo Live.", "Waiting for Live sysmodule...");
         SwkbdConfig kbd;
         if (R_FAILED(swkbdCreate(&kbd, 0))) return T("Não foi possível abrir o teclado.", "Failed to open keyboard.");
@@ -261,6 +267,7 @@ const char *live_tab_input(u64 down, bool tap, int x, int y, bool poll, bool mic
                     int d = 0;
                     for (size_t i = 0; i < slen; i++) if (s[i] == '-') d++;
                     key_dash_hint = d;
+                    g_row = ROW_ARM; // Next step
                 }
             } else {
                 msg = T("Use apenas a chave, sem espaços.", "Enter stream key only, without spaces.");
@@ -271,24 +278,26 @@ const char *live_tab_input(u64 down, bool tap, int x, int y, bool poll, bool mic
     }
 
     // Arm Live [X] or Dry Run [Y] — WORKS WITH OR WITHOUT MICROPHONE!
-    bool live = (down & HidNpadButton_X) || (tap && ui_pt_in_rect(x, y, BTN_LIVE_X, BTN_LIVE_Y, BTN_LIVE_W, BTN_LIVE_H));
-    bool test = (down & HidNpadButton_Y) || (tap && ui_pt_in_rect(x, y, BTN_TEST_X, BTN_TEST_Y, BTN_TEST_W, BTN_TEST_H));
+    bool live = act == ROW_ARM, test = act == ROW_TEST;
     if (live || test) {
         bool has_audio = (cfg->game_vol_pct > 0) || (mic && cfg->mic_enabled && cfg->mic_gain_pct > 0);
         if (!has_audio) {
-            return T("Aumente o Volume do Jogo (ou conecte um mic) no Estúdio.",
-                     "Raise Game Volume (or connect a mic) in Studio.");
+            return T("Aumente o volume do jogo na aba Gravar.",
+                     "Raise the game volume in the Record tab.");
         }
         if (live_platform_needs_url(plat)) {
             RtmpEndpoint ep;
             if (!rtmp_url_parse(cfg->live_custom_url, &ep)) {
-                return T("Aperte ZL para informar a URL do servidor primeiro.",
-                         "Press ZL to enter the server URL first.");
+                g_row = ROW_SERVER;
+                return T("Digite o servidor primeiro (ZL).",
+                         "Enter the server first (ZL).");
             }
         }
         if (live && !status.has_key) {
-            return T("Aperte A para informar sua chave de transmissão primeiro.",
-                     "Press A to enter your stream key first.");
+            g_row = ROW_KEY;
+            ui_list_show(&g_rows, row_y(g_row, plat), row_h(g_row, plat));
+            return T("Digite a chave de transmissão primeiro (A).",
+                     "Enter your stream key first (A).");
         }
         return update(live ? L_ARM : L_TEST, plat, NULL, cfg->live_custom_url);
     }
@@ -314,7 +323,7 @@ static UiColor platform_bg_dark(unsigned plat) {
 }
 
 static const char *state_title(void) {
-    if (!online) return T("Módulo indisponível", "Module offline");
+    if (!online) return T("Falta reiniciar", "Reboot needed");
     if (status.armed == L_TEST) return T("Ensaio preparado", "Dry run armed");
     if (status.armed == L_ARM)  return T("Live preparada", "Live armed");
     switch (status.state) {
@@ -328,15 +337,15 @@ static const char *state_title(void) {
         case L_ERROR:  return T("Live interrompida", "Stream stopped");
         case L_CHECK:  return T("Ensaio rodando", "Dry run active");
         case L_PASSED: return T("Ensaio concluído!", "Dry run passed!");
-        default:       return T("Pronto pra transmitir", "Ready to stream");
+        default:       return status.has_key ? T("Pronto para transmitir", "Ready to stream") : T("Falta a chave", "Key needed");
     }
 }
 
 static const char *detail(unsigned plat, int fps) {
-    if (!online) return T("Reinicie o Switch após atualizar o sysmodule.",
-                          "Reboot Switch after updating sys-studio.");
-    if (status.armed) return T("Atalho armado por 10 min • 1 sessão.",
-                               "Shortcut armed for 10 min • 1 session.");
+    if (!online) return T("Reinicie o console para poder transmitir.",
+                          "Reboot the console to be able to stream.");
+    if (status.armed) return T("Abra o jogo e segure o atalho em até 10 minutos.",
+                               "Open the game and hold the shortcut within 10 minutes.");
     switch (status.error) {
         case 0:
             if (status.state == L_PASSED) return T("Conexão, vídeo e AAC validados sem publicar!",
@@ -360,8 +369,8 @@ static const char *detail(unsigned plat, int fps) {
                                    "Server rejected stream key or channel not live-enabled.");
         case 41:          return T("Confira volume do jogo ou encerre outra gravação.",
                                    "Check game volume or stop local recording first.");
-        case 43: case 44: return T("Captura pausada >45s (HOME ou jogo sem captura).",
-                                   "Capture paused >45s (HOME or unsupported game).");
+        case 43: case 44: return T("Captura pausada >45s (tela sem captura).",
+                                   "Capture paused >45s (screen gives no video).");
         case 30: case 36: return T("Falha no codificador de áudio AAC.",
                                    "AAC audio encoder error.");
         case 40:          return T("Memória insuficiente para iniciar.",
@@ -371,229 +380,153 @@ static const char *detail(unsigned plat, int fps) {
     }
 }
 
-static void draw_step_row(UiGfx *u, int x, int cy, const char *num, const char *text) {
-    ui_fill_circle(u, x + 13, cy, 13, COL_CYAN_DARK);
-    ui_stroke_rrect(u, x, cy - 13, 26, 26, 13, ui_alpha(COL_CYAN, 170));
-    ui_text_center_xy(u, FONT_XS, x + 13, cy, COL_CYAN, num);
-    ui_text_mid(u, FONT_MD, x + 38, cy, COL_TEXT, text);
-}
-
-static void draw_metric_box(UiGfx *u, int x, int y, int w, int h, const char *label, const char *val, UiColor val_col) {
-    ui_fill_rrect(u, x, y, w, h, 10, COL_SURFACE);
-    ui_stroke_rrect(u, x, y, w, h, 10, (UiColor){ 32, 44, 66, 255 });
-    ui_text_center_xy(u, FONT_XS, x + w / 2, y + 15, COL_DIM, label);
-    ui_text_center_xy(u, FONT_MD, x + w / 2, y + 36, val_col, val);
+// A row that opens something: the button it answers to, on the right. Gives where the words must stop.
+static int draw_row_button(UiGfx *u, int cy, const char *key, const char *label, UiColor bg, UiColor line, UiColor fg) {
+    int w = ui_text_width(u, FONT_SM, label) + ui_text_width(u, FONT_XS, key) + 64;
+    if (w < 130) w = 130;
+    ui_draw_action_btn(u, ROW_X + ROW_W - 20 - w, cy - 19, w, 38, 12, FONT_SM, key, label, bg, line, fg);
+    return ROW_X + ROW_W - 20 - w;
 }
 
 void live_tab_draw(UiGfx *u, bool mic, const StudioConfig *cfg, int32_t peak, int fps) {
-    char buf[140];
     unsigned plat = (unsigned)(cfg->live_platform >= 0 && cfg->live_platform < L_PLAT_COUNT ? cfg->live_platform : 0);
-    bool has  = online && status.has_key;
+    bool has       = online && status.has_key;
     bool mic_ready = mic && cfg->mic_enabled && cfg->mic_gain_pct > 0;
-    UiColor acc = platform_accent(plat);
-    UiColor acc_dark = platform_bg_dark(plat);
+    bool on_air    = online && (status.state == L_ON || status.state == L_CHECK);
+    UiColor acc = platform_accent(plat), acc_dark = platform_bg_dark(plat);
+    RtmpEndpoint ep;
+    bool ep_ok = live_resolve_endpoint(plat, cfg->live_custom_url, &ep);
 
-    // -----------------------------------------------------------------------
-    // LEFT CARD: Multi-Platform Live Configuration & Audio Mix (24, 88, 720, 570)
-    // -----------------------------------------------------------------------
-    ui_draw_card(u, LC_X, LC_Y, LC_W, LC_H, 16, false);
+    // ---- The shortcut and what is going on
+    ui_draw_card(u, 24, 88, 400, 570, 16, false);
+    bool no_key = online && !status.has_key && !status.armed && status.state == L_OFF;
+    UiColor c = !online || no_key || status.state == L_ERROR ? COL_AMBER : on_air ? COL_CORAL : status.armed ? COL_CYAN : COL_GREEN;
+    ui_fill_circle(u, 55, 126, 7, c);
+    ui_text_clipped_mid(u, FONT_XL, 74, 125, 326, COL_WHITE, state_title());
+    ui_text_wrap(u, FONT_SM, 48, 150, 352, 2, !online || status.state == L_ERROR ? COL_AMBER : COL_MUTED, detail(plat, fps));
 
-    // Header row (cy = 120)
-    ui_fill_rrect(u, 48, 104, 44, 32, 9, acc);
-    ui_draw_play_triangle(u, 71, 120, 12, (plat == L_PLAT_KICK) ? COL_BLACK : COL_WHITE);
-    snprintf(buf, sizeof buf, "%s Live", live_platform_name(plat));
-    ui_text_mid(u, FONT_XL, 104, 120, COL_TEXT, buf);
+    ui_fill_rrect(u, 48, 206, 352, 148, 14, COL_SURFACE);
+    ui_stroke_rrect(u, 48, 206, 352, 148, 14, status.armed ? COL_CYAN : (UiColor){ 32, 44, 66, 255 });
+    ui_draw_keys(u, 224, 262, 64, "L+R+↓");
+    ui_text_center_xy(u, FONT_SM, 224, 322, COL_TEXT, T("Segure 1,5 s para começar e para encerrar", "Hold 1.5 s to start and to stop"));
 
-    RtmpEndpoint ep_preview;
-    bool ep_ok = live_resolve_endpoint(plat, cfg->live_custom_url, &ep_preview);
-    const char *proto_lbl = (ep_ok && !ep_preview.use_tls) ? "RTMP" : "RTMPS";
-    int rx_end = LC_X + LC_W - 24;
-    int p1w = ui_text_width(u, FONT_XS, proto_lbl) + 22;
-    const char *mode_lbl = fps == 60 ? "720p • 60 fps" : "720p • 30 fps";
-    int p2w = ui_text_width(u, FONT_XS, mode_lbl) + 22;
-    ui_draw_pill_h(u, rx_end - p1w, 107, 26, FONT_XS, proto_lbl, COL_SURFACE, COL_BORDER, COL_MUTED);
-    ui_draw_pill_h(u, rx_end - p1w - 8 - p2w, 107, 26, FONT_XS, mode_lbl, COL_CYAN_DARK, ui_alpha(COL_CYAN, 150), COL_CYAN);
+    ui_text(u, FONT_SM, 48, 378, COL_MUTED, T("Passo a passo", "Step by step"));
+    ui_draw_step(u, 48, 424, 352, "1", T("Escolha o site e digite a chave", "Pick the site, enter the key"));
+    ui_draw_step(u, 48, 470, 352, "2", T("Aperte X e saia com +", "Press X, then exit with +"));
+    ui_draw_step(u, 48, 516, 352, "3", T("Abra o jogo e segure o atalho", "Open the game, hold the shortcut"));
 
-    // 4 Platform Selector Pills (YouTube / Twitch / Kick / Custom RTMP)
-    for (int i = 0; i < L_PLAT_COUNT; i++) {
-        int px = PLAT_X0 + i * (PLAT_W + PLAT_GAP);
-        bool sel = ((unsigned)i == plat);
-        UiColor pa = platform_accent((unsigned)i);
-        UiColor pb = platform_bg_dark((unsigned)i);
-        ui_fill_rrect(u, px, PLAT_Y, PLAT_W, PLAT_H, 10, sel ? pb : COL_SURFACE);
-        ui_stroke_rrect(u, px, PLAT_Y, PLAT_W, PLAT_H, 10, sel ? pa : COL_BORDER);
-        ui_text_center_xy(u, FONT_SM, px + PLAT_W / 2, PLAT_Y + PLAT_H / 2,
-                          sel ? (i == L_PLAT_KICK ? COL_KICK : COL_WHITE) : COL_MUTED,
-                          live_platform_name((unsigned)i));
-    }
+    ui_draw_action_btn(u, STOP_X, STOP_Y, STOP_W, STOP_H, 12, FONT_MD, "B", T("Cancelar ou encerrar", "Cancel or stop"),
+                       on_air ? COL_CORAL_DARK : status.armed ? COL_CARD_HI : COL_SURFACE, on_air ? COL_CORAL : COL_BORDER,
+                       on_air ? COL_WHITE : status.armed ? COL_TEXT : COL_MUTED);
 
-    // Server URL Bar (preset read-only for YouTube/Twitch; editable [ZL] for Kick/Custom!)
-    ui_text_mid(u, FONT_XS, 48, 198, COL_MUTED,
-                live_platform_needs_url(plat)
-                    ? T("SERVIDOR RTMP / RTMPS (TOQUE OU APERTE ZL)", "RTMP / RTMPS SERVER (TAP OR PRESS ZL)")
-                    : T("SERVIDOR OFICIAL (AUTOMÁTICO)", "OFFICIAL INGEST SERVER (AUTO)"));
+    // ---- The list
+    ui_draw_card(u, 440, 88, 816, 570, 16, false);
+    g_rows.content = row_y(ROW_COUNT, plat) + 8;
+    const int top = ui_list_begin(u, &g_rows);
+    ui_text_mid(u, FONT_LG, ROW_X + 4, top + 20, COL_TEXT, T("Sua live", "Your live"));
+    ui_text_mid(u, FONT_LG, ROW_X + 4, top + row_y(ROW_SOUND, plat) - 26, COL_TEXT, T("Detalhes", "Details"));
+    for (int i = 0; i < ROW_COUNT; i++) {
+        const int h = row_h(i, plat), y = top + row_y(i, plat), cy = y + h / 2, right = ROW_X + ROW_W - 20;
+        if (!h || y > g_rows.y + g_rows.h || y + h < g_rows.y) continue;
+        const bool foc = i == g_row;
 
-    bool needs_url = live_platform_needs_url(plat);
-    ui_fill_rrect(u, URL_X, URL_Y, URL_W, URL_H, 10, COL_SURFACE);
-    ui_stroke_rrect(u, URL_X, URL_Y, URL_W, URL_H, 10,
-                    needs_url ? (ep_ok ? acc : COL_AMBER) : (UiColor){ 32, 44, 66, 255 });
-    if (needs_url) {
-        ui_fill_rrect(u, URL_X + 12, URL_Y + 9, 32, 24, 12, acc_dark);
-        ui_stroke_rrect(u, URL_X + 12, URL_Y + 9, 32, 24, 12, acc);
-        ui_text_center_xy(u, FONT_XS, URL_X + 28, URL_Y + URL_H / 2, (plat == L_PLAT_KICK) ? COL_KICK : COL_WHITE, "ZL");
-        ui_text_clipped_mid(u, FONT_SM, URL_X + 54, URL_Y + URL_H / 2, URL_W - 68,
-                            ep_ok ? COL_TEXT : COL_AMBER,
-                            cfg->live_custom_url[0] ? cfg->live_custom_url
-                                                    : (plat == L_PLAT_KICK
-                                                       ? T("Digite a URL RTMPS do painel do Kick...", "Enter your Kick Dashboard RTMPS URL...")
-                                                       : T("Digite rtmps://host/app ou rtmp://ip:1935/live", "Enter rtmps://host/app or rtmp://ip:1935/live")));
-    } else {
-        ui_text_clipped_mid(u, FONT_SM, URL_X + 16, URL_Y + URL_H / 2, URL_W - 32, COL_MUTED, ep_preview.tc_url);
-    }
-
-    // Stream Key Bar + [−] Clear Button
-    ui_text_mid(u, FONT_XS, 48, 266, COL_MUTED,
-                T("CHAVE DE TRANSMISSÃO (SOMENTE NA RAM — NUNCA SALVA NO SD)",
-                  "STREAM KEY (RAM ONLY — NEVER SAVED TO SD CARD)"));
-
-    ui_fill_rrect(u, KEY_X, KEY_Y, KEY_W, KEY_H, 12, COL_SURFACE);
-    ui_stroke_rrect(u, KEY_X, KEY_Y, KEY_W, KEY_H, 12, has ? COL_GREEN : COL_BORDER_HI);
-    ui_fill_rrect(u, KEY_X + 12, KEY_Y + 12, 28, 24, 12, has ? COL_GREEN_DARK : COL_CYAN_DARK);
-    ui_stroke_rrect(u, KEY_X + 12, KEY_Y + 12, 28, 24, 12, has ? COL_GREEN : COL_CYAN);
-    ui_text_center_xy(u, FONT_XS, KEY_X + 26, KEY_Y + KEY_H / 2, has ? COL_GREEN : COL_CYAN, "A");
-
-    char key_lbl[88];
-    if (has && key_len_hint > 0) {
-        snprintf(key_lbl, sizeof key_lbl, T("Chave na memória (%d chars, %d hífens)  •  Trocar",
-                                           "Key in RAM (%d chars, %d dashes)  •  Change"),
-                 key_len_hint, key_dash_hint);
-    } else if (has) {
-        snprintf(key_lbl, sizeof key_lbl, "%s", T("Chave carregada na memória  •  Trocar", "Stream key loaded in RAM  •  Change"));
-    } else {
-        snprintf(key_lbl, sizeof key_lbl, T("Digitar chave do %s", "Enter %s stream key"), live_platform_name(plat));
-    }
-    ui_text_clipped_mid(u, FONT_MD, KEY_X + 50, KEY_Y + KEY_H / 2, KEY_W - 64, has ? COL_GREEN : COL_TEXT, key_lbl);
-
-    ui_draw_action_btn(u, CLR_X, CLR_Y, CLR_W, CLR_H, 12, FONT_MD, "-", T("Apagar", "Clear"),
-                       has ? COL_CORAL_DARK : COL_SURFACE,
-                       has ? ui_alpha(COL_CORAL, 180) : COL_BORDER,
-                       has ? COL_CORAL : COL_DIM);
-
-    // Divider
-    ui_fill_rect(u, 48, 340, LC_W - 48, 1, COL_BORDER);
-
-    // Audio Mix & Recessed VU Meter (Supports Game+Mic OR Game-Only!)
-    ui_text_mid(u, FONT_XS, 48, 358, COL_MUTED, T("ÁUDIO DA TRANSMISSÃO", "STREAM AUDIO MIX"));
-
-    ui_draw_mic_icon(u, 60, 384, mic_ready ? COL_CYAN : COL_MUTED);
-    if (mic_ready) {
-        snprintf(buf, sizeof buf, T("Voz %d%%   •   Jogo %d%%   •   Duck %d%%",
-                                    "Voice %d%%   •   Game %d%%   •   Duck %d%%"),
-                 cfg->mic_gain_pct, cfg->game_vol_pct, cfg->auto_duck_pct);
-    } else {
-        snprintf(buf, sizeof buf, T("Somente Áudio do Jogo (%d%%)  •  Sem microfone",
-                                    "Game Audio Only (%d%%)  •  No mic connected"),
-                 cfg->game_vol_pct);
-    }
-    ui_text_clipped_mid(u, FONT_SM, 80, 384, 440, mic_ready ? COL_TEXT : COL_CYAN, buf);
-
-    const char *aac_lbl = "AAC 128k • 48 kHz";
-    int aw = ui_text_width(u, FONT_XS, aac_lbl) + 20;
-    ui_draw_pill_h(u, rx_end - aw, 371, 26, FONT_XS, aac_lbl, COL_SURFACE, COL_BORDER, COL_MUTED);
-
-    // Recessed VU well (x=48, y=406, w=672, h=38) with 52 centered LED segments
-    ui_fill_rrect(u, 48, 406, 672, 38, 10, COL_SURFACE);
-    ui_stroke_rrect(u, 48, 406, 672, 38, 10, (UiColor){ 30, 41, 63, 255 });
-    float amp = mic_ready ? (peak * (float)cfg->mic_gain_pct / 3276700.0f) : 0.0f;
-    if (amp > 1.0f) amp = 1.0f;
-    const int bars = 52;
-    const int step = 12;
-    int bx0 = 48 + (672 - (bars * step - 3)) / 2;
-    for (int i = 0; i < bars; i++) {
-        UiColor c = (i >= 45) ? COL_CORAL : ((i >= 36) ? COL_AMBER : COL_CYAN);
-        bool lit = (amp * (float)bars > (float)i);
-        ui_fill_rrect(u, bx0 + i * step, 417, 9, 16, 3, lit ? c : (UiColor){ 30, 41, 62, 255 });
-    }
-
-    // Primary Action Buttons
-    bool can_arm = has && ep_ok;
-    ui_draw_action_btn(u, BTN_LIVE_X, BTN_LIVE_Y, BTN_LIVE_W, BTN_LIVE_H, 14, FONT_LG,
-                       "X", T("Preparar Live", "Arm Live"),
-                       can_arm ? acc : COL_CARD_HI,
-                       can_arm ? ui_alpha(COL_WHITE, 90) : COL_BORDER,
-                       can_arm ? ((plat == L_PLAT_KICK) ? COL_BLACK : COL_WHITE) : COL_DIM);
-
-    ui_draw_action_btn(u, BTN_TEST_X, BTN_TEST_Y, BTN_TEST_W, BTN_TEST_H, 14, FONT_LG,
-                       "Y", T("Ensaio de 15 s", "15s Dry Run"),
-                       COL_CYAN_DARK, ui_alpha(COL_CYAN, 200), COL_CYAN);
-
-    // Bottom Tips Card (y=530..638)
-    ui_fill_rrect(u, 48, 530, 672, 106, 12, COL_SURFACE);
-    ui_stroke_rrect(u, 48, 530, 672, 106, 12, (UiColor){ 30, 41, 63, 255 });
-    ui_text_mid(u, FONT_SM, 64, 553, COL_TEXT,
-                T("•  Use Esq / Dir (ou toque) para alternar YouTube, Twitch, Kick e Custom.",
-                  "•  Press Left / Right (or tap) to switch YouTube, Twitch, Kick & Custom."));
-    ui_text_mid(u, FONT_SM, 64, 583, COL_MUTED,
-                T("•  Funciona com headset USB/P2 OU somente som do jogo (sem microfone!).",
-                  "•  Works with USB/3.5mm headset OR game audio only (no mic required!)."));
-    ui_text_mid(u, FONT_SM, 64, 613, COL_DIM,
-                T("•  Fila com áudio prioritário • Tolerância de 45 s para loadings.",
-                  "•  Audio-priority queue • 45 s loading-screen resilience."));
-
-    // -----------------------------------------------------------------------
-    // RIGHT CARD: Session Status, Step Guide & 2x2 Telemetry Grid (762, 88, 494, 570)
-    // -----------------------------------------------------------------------
-    ui_draw_card(u, RC_X, RC_Y, RC_W, RC_H, 16, false);
-
-    ui_text_mid(u, FONT_XS, 786, 120, COL_MUTED, T("STATUS DA SESSÃO", "SESSION STATUS"));
-
-    const char *pill_txt = "OFFLINE";
-    UiColor pill_bg = COL_SURFACE, pill_bd = COL_BORDER, pill_fg = COL_MUTED;
-    if (online) {
-        if (status.state == L_ON || status.state == L_CHECK) {
-            pill_txt = (status.state == L_ON) ? T("AO VIVO", "LIVE") : T("ENSAIO", "DRY RUN");
-            pill_bg = COL_CORAL_DARK; pill_bd = COL_CORAL; pill_fg = COL_CORAL;
-        } else if (status.armed) {
-            pill_txt = T("ARMADO", "ARMED");
-            pill_bg = COL_CYAN_DARK; pill_bd = COL_CYAN; pill_fg = COL_CYAN;
-        } else if (status.state == L_ERROR) {
-            pill_txt = T("ERRO", "ERROR");
-            pill_bg = COL_AMBER_DARK; pill_bd = COL_AMBER; pill_fg = COL_AMBER;
-        } else {
-            pill_txt = T("PRONTO", "READY");
-            pill_bg = COL_GREEN_DARK; pill_bd = ui_alpha(COL_GREEN, 180); pill_fg = COL_GREEN;
+        if (i == ROW_ARM) {
+            bool can = has && ep_ok && !on_air && !status.armed;
+            const char *label = on_air ? T("Em andamento", "In progress") : status.armed ? T("Tudo pronto • agora segure L + R + ↓", "All set • now hold L + R + ↓")
+                                                                                         : T("Preparar live", "Arm live");
+            if (foc) ui_fill_rrect(u, ROW_X - 1, y - 1, ROW_W + 2, h + 2, 16, can ? COL_WHITE : COL_CYAN);
+            ui_draw_action_btn(u, ROW_X + 2, y + 2, ROW_W - 4, h - 4, 14, FONT_LG, "X", label,
+                               can ? acc : COL_CARD_HI, can ? ui_alpha(COL_WHITE, 90) : COL_BORDER,
+                               can ? (plat == L_PLAT_KICK ? COL_BLACK : COL_WHITE) : COL_MUTED);
+            continue;
         }
+
+        ui_draw_row(u, ROW_X, y, ROW_W, h, i < ROW_ARM, foc);
+        if (i == ROW_PLATFORM) {
+            ui_text_mid(u, FONT_LG, ROW_X + 20, y + 28, foc ? COL_WHITE : COL_TEXT, T("Onde transmitir", "Where to stream"));
+            for (int k = 0; k < L_PLAT_COUNT; k++) {
+                bool sel = (unsigned)k == plat;
+                int  px  = PILL_X + k * (PILL_W + PILL_GAP);
+                ui_fill_rrect(u, px, y + 52, PILL_W, 42, 12, sel ? platform_bg_dark((unsigned)k) : COL_CARD);
+                ui_stroke_rrect(u, px, y + 52, PILL_W, 42, 12, sel ? platform_accent((unsigned)k) : COL_BORDER);
+                ui_text_center_xy(u, FONT_MD, px + PILL_W / 2, y + 73, sel ? COL_WHITE : COL_MUTED, live_platform_name((unsigned)k));
+            }
+            continue;
+        }
+
+        char title[64] = "", sub[160] = "", val[40] = "";
+        int  left_of = right;
+        UiColor sub_col = COL_MUTED, val_col = COL_TEXT;
+        switch (i) {
+            case ROW_SERVER:
+                snprintf(title, sizeof title, "%s", T("Servidor", "Server"));
+                snprintf(sub, sizeof sub, "%s", cfg->live_custom_url[0] ? cfg->live_custom_url
+                         : plat == L_PLAT_KICK ? T("Copie o endereço RTMPS do painel do Kick", "Copy the RTMPS address from the Kick dashboard")
+                                               : T("Exemplo: rtmps://host/app ou rtmp://ip:1935/live", "Example: rtmps://host/app or rtmp://ip:1935/live"));
+                sub_col = ep_ok ? COL_TEXT : COL_AMBER;
+                left_of = draw_row_button(u, cy, "ZL", cfg->live_custom_url[0] ? T("Trocar", "Change") : T("Digitar", "Enter"), acc_dark, acc, COL_WHITE);
+                break;
+            case ROW_KEY:
+                snprintf(title, sizeof title, T("Chave do %s", "%s stream key"), live_platform_name(plat));
+                if (has && key_len_hint > 0) snprintf(sub, sizeof sub, T("Pronta: %d letras, %d hífens • some ao desligar", "Ready: %d characters, %d dashes • gone at power off"), key_len_hint, key_dash_hint);
+                else snprintf(sub, sizeof sub, "%s", has ? T("Pronta • some ao desligar o console", "Ready • gone when the console turns off")
+                                                         : T("Fica só na memória, nunca vai para o cartão", "Stays in memory, never saved to the card"));
+                if (has) sub_col = COL_GREEN;
+                left_of = has ? draw_row_button(u, cy, "A", T("Trocar", "Change"), COL_CARD, COL_BORDER, COL_TEXT)
+                              : draw_row_button(u, cy, "A", T("Digitar", "Enter"), COL_CYAN_DARK, COL_CYAN, COL_WHITE);
+                break;
+            case ROW_TEST:
+                snprintf(title, sizeof title, "%s", T("Ensaio de 15 segundos", "15-second dry run"));
+                snprintf(sub, sizeof sub, "%s", T("Confere conexão, imagem e som sem publicar nada", "Checks connection, picture and sound, publishes nothing"));
+                left_of = draw_row_button(u, cy, "Y", T("Ensaiar", "Dry run"), COL_CYAN_DARK, ui_alpha(COL_CYAN, 170), COL_TEXT);
+                break;
+            case ROW_SOUND:
+                snprintf(title, sizeof title, "%s", T("Som da live", "Live sound"));
+                snprintf(sub, sizeof sub, "%s", T("Para mudar os volumes, use a aba Gravar", "Change the volumes in the Record tab"));
+                if (mic_ready) snprintf(val, sizeof val, T("Voz %d%% • Jogo %d%%", "Voice %d%% • Game %d%%"), cfg->mic_gain_pct, cfg->game_vol_pct);
+                else           snprintf(val, sizeof val, T("Só o jogo, %d%%", "Game only, %d%%"), cfg->game_vol_pct);
+                break;
+            case ROW_QUALITY:
+                snprintf(title, sizeof title, "%s", T("Qualidade", "Quality"));
+                snprintf(sub, sizeof sub, "%s", T("Som AAC 128k, 48 kHz • mude os quadros na aba Gravar", "AAC 128k, 48 kHz sound • change the fps in the Record tab"));
+                snprintf(val, sizeof val, "720p • %d fps", fps == 60 ? 60 : 30);
+                break;
+            case ROW_OFFICIAL:
+                snprintf(title, sizeof title, "%s", T("Servidor", "Server"));
+                snprintf(sub, sizeof sub, "%s", ep.tc_url);
+                snprintf(val, sizeof val, "%s", T("Automático", "Automatic"));
+                break;
+            case ROW_PROGRESS:
+                snprintf(title, sizeof title, "%s", T("Andamento", "Progress"));
+                snprintf(sub, sizeof sub, T("Quadros %u • Blocos de som %u • Perdas %u", "Frames %u • Sound blocks %u • Drops %u"), status.frames, status.audio, status.dropped);
+                if (status.dropped) sub_col = COL_AMBER;
+                if (status.error) snprintf(val, sizeof val, T("Erro E%02u", "Error E%02u"), status.error);
+                else              snprintf(val, sizeof val, "%s", T("Sem erros", "No errors"));
+                val_col = status.error ? COL_CORAL : COL_GREEN;
+                break;
+            case ROW_LOADING:
+                snprintf(title, sizeof title, "%s", T("Telas de carregamento", "Loading screens"));
+                snprintf(sub, sizeof sub, "%s", T("A live continua se a imagem parar por até 45 segundos", "The live goes on if the picture stops for up to 45 seconds"));
+                break;
+            default: // ROW_CLEAR
+                snprintf(title, sizeof title, "%s", T("Apagar a chave", "Clear the key"));
+                snprintf(sub, sizeof sub, "%s", T("Tira a chave da memória agora", "Removes the key from memory now"));
+                left_of = draw_row_button(u, cy, "-", T("Apagar", "Clear"), has ? COL_CORAL_DARK : COL_SURFACE, has ? ui_alpha(COL_CORAL, 180) : COL_BORDER, has ? COL_WHITE : COL_DIM);
+        }
+        if (val[0]) {
+            ui_text_mid_right(u, FONT_MD, right, cy, val_col, val);
+            left_of = right - ui_text_width(u, FONT_MD, val);
+        }
+        if (i == ROW_SOUND && mic_ready) { // Is the voice coming in?
+            int w = peak > 0 ? (int)((int64_t)peak * cfg->mic_gain_pct / 100 * 110 / 32767) : 0;
+            left_of -= 130;
+            ui_fill_rrect(u, left_of, cy - 4, 110, 8, 4, COL_SURFACE);
+            if (w > 7) ui_fill_rrect(u, left_of, cy - 4, w > 110 ? 110 : w, 8, 4, w > 100 ? COL_AMBER : COL_CYAN);
+        }
+        const bool big = i < ROW_ARM;
+        const int  tw  = left_of - 24 - (ROW_X + 20);
+        ui_text_clipped_mid(u, big ? FONT_LG : FONT_MD, ROW_X + 20, cy - (big ? 13 : 11), tw, foc ? COL_WHITE : COL_TEXT, title);
+        ui_text_clipped_mid(u, FONT_SM, ROW_X + 20, cy + (big ? 15 : 13), tw, sub_col, sub);
     }
-    int spw = ui_text_width(u, FONT_XS, pill_txt) + 22;
-    ui_draw_pill_h(u, RC_X + RC_W - 24 - spw, 107, 26, FONT_XS, pill_txt, pill_bg, pill_bd, pill_fg);
-
-    ui_text_clipped_mid(u, FONT_XL, 786, 162, 446, COL_WHITE, state_title());
-    ui_text_clipped_mid(u, FONT_SM, 786, 198, 446, COL_MUTED, detail(plat, fps));
-
-    ui_fill_rect(u, 786, 224, 446, 1, COL_BORDER);
-
-    draw_step_row(u, 786, 254, "1", T("Aperte X (ou Y) e saia com +", "Press X (or Y) and exit with +"));
-    draw_step_row(u, 786, 294, "2", T("Abra o jogo e segure por 1,5 s:", "Open your game and hold 1.5 s:"));
-
-    ui_fill_rrect(u, 786, 322, 446, 68, 14, COL_SURFACE);
-    ui_stroke_rrect(u, 786, 322, 446, 68, 14, ui_alpha(COL_CYAN, 170));
-    ui_text_center_xy(u, FONT_XL, 786 + 223, 356, COL_CYAN, "L   +   R   +   ↓");
-
-    draw_step_row(u, 786, 418, "3", T("Repita o atalho para encerrar", "Repeat the combo to stop live"));
-
-    char v_fr[24], v_aa[24], v_dr[24], v_er[24];
-    snprintf(v_fr, sizeof v_fr, "%u", status.frames);
-    snprintf(v_aa, sizeof v_aa, "%u", status.audio);
-    snprintf(v_dr, sizeof v_dr, "%u", status.dropped);
-    if (status.error == 0) snprintf(v_er, sizeof v_er, "OK");
-    else                   snprintf(v_er, sizeof v_er, "E%02u", status.error);
-
-    draw_metric_box(u, 786,       446, 217, 54, T("QUADROS H.264", "H.264 FRAMES"), v_fr, COL_TEXT);
-    draw_metric_box(u, 786 + 229, 446, 217, 54, T("BLOCOS AAC",    "AAC BLOCKS"),   v_aa, COL_CYAN);
-    draw_metric_box(u, 786,       512, 217, 54, T("PERDAS FILA",   "QUEUE DROPS"),  v_dr, status.dropped > 0 ? COL_AMBER : COL_GREEN);
-    draw_metric_box(u, 786 + 229, 512, 217, 54, T("STATUS / CÓD.", "STATUS / CODE"), v_er, status.error > 0 ? COL_CORAL : COL_GREEN);
-
-    ui_draw_action_btn(u, BTN_STOP_X, BTN_STOP_Y, BTN_STOP_W, BTN_STOP_H, 12, FONT_MD,
-                       "B", T("Cancelar ou Encerrar", "Cancel or Stop"),
-                       COL_CARD_HI, COL_BORDER, COL_TEXT);
+    ui_list_end(u, &g_rows, COL_CARD);
 }

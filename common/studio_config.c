@@ -21,6 +21,7 @@ void studio_config_defaults(StudioConfig *cfg) {
     cfg->voice_pro_dsp             = true;
     cfg->dual_audio_track          = true;
     cfg->led_indicator             = true;
+    cfg->record_all                = true;
     cfg->auto_stop_idle_sec        = 120;
     cfg->usb_mic_universal         = true;
     cfg->usb_mic_vid               = 0;
@@ -109,6 +110,7 @@ bool studio_config_load(StudioConfig *cfg) {
         else if (strcmp(k, "voice_pro_dsp") == 0)        cfg->voice_pro_dsp = (atoi(v) != 0);
         else if (strcmp(k, "dual_audio_track") == 0)     cfg->dual_audio_track = (atoi(v) != 0);
         else if (strcmp(k, "led_indicator") == 0)        cfg->led_indicator = (atoi(v) != 0);
+        else if (strcmp(k, "record_all") == 0)           cfg->record_all = (atoi(v) != 0);
         else if (strcmp(k, "auto_stop_idle_sec") == 0)   cfg->auto_stop_idle_sec = clamp_int(atoi(v), 30, 600);
         else if (strcmp(k, "usb_mic_universal") == 0)    cfg->usb_mic_universal = (atoi(v) != 0);
         else if (strcmp(k, "usb_mic_learned") == 0) {
@@ -157,6 +159,7 @@ bool studio_config_save(const StudioConfig *cfg) {
     fprintf(f, "voice_pro_dsp=%d\n", cfg->voice_pro_dsp ? 1 : 0);
     fprintf(f, "dual_audio_track=%d\n", cfg->dual_audio_track ? 1 : 0);
     fprintf(f, "led_indicator=%d\n", cfg->led_indicator ? 1 : 0);
+    fprintf(f, "record_all=%d\n", cfg->record_all ? 1 : 0);
     fprintf(f, "auto_stop_idle_sec=%d\n", cfg->auto_stop_idle_sec);
     fprintf(f, "usb_mic_universal=%d\n", cfg->usb_mic_universal ? 1 : 0);
     if (cfg->usb_mic_vid) {
@@ -168,7 +171,6 @@ bool studio_config_save(const StudioConfig *cfg) {
         fprintf(f, "live_custom_url=%s\n", cfg->live_custom_url);
     }
 
-    fflush(f);
-    fclose(f);
-    return true;
+    bool ok = fflush(f) == 0 && !ferror(f);
+    return fclose(f) == 0 && ok;
 }

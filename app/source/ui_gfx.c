@@ -559,6 +559,33 @@ void ui_text_clipped_mid(UiGfx *g, UiFontId fid, int x, int cy, int max_w, UiCol
     ui_text_mid(g, fid, x, cy, c, "...");
 }
 
+// Breaks at spaces; what does not fit in the last line is cut
+void ui_text_wrap(UiGfx *g, UiFontId fid, int x, int y, int max_w, int lines, UiColor c, const char *text) {
+    const int step = ui_text_height(g, fid) + 4;
+    while (text && *text && lines-- > 0) {
+        char line[160];
+        size_t fit = 0;
+        for (size_t i = 1; lines > 0 && i < sizeof(line); i++) {
+            if (text[i] && text[i] != ' ') continue;
+            memcpy(line, text, i);
+            line[i] = '\0';
+            if (fit && ui_text_width(g, fid, line) > max_w) break;
+            fit = i;
+            if (!text[i]) break;
+        }
+        if (!fit) { // Last line, or a word longer than the line
+            ui_text_clipped(g, fid, x, y, max_w, c, text);
+            return;
+        }
+        memcpy(line, text, fit);
+        line[fit] = '\0';
+        ui_text_clipped(g, fid, x, y, max_w, c, line);
+        text += fit;
+        while (*text == ' ') text++;
+        y += step;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Studio UI Widgets
 // ---------------------------------------------------------------------------
@@ -702,4 +729,47 @@ void ui_draw_mic_icon(UiGfx *g, int cx, int cy, UiColor c) {
     // Stem + base
     ui_fill_rect(g, cx - 1, cy + 7, 2, 4, c);
     ui_fill_rrect(g, cx - 5, cy + 10, 10, 2, 1, c);
+}
+
+void ui_draw_row(UiGfx *g, int x, int y, int w, int h, bool big, bool focused) {
+    if (focused) {
+        ui_fill_rrect(g, x, y, w, h, 14, COL_CARD_HI);
+        ui_stroke_rrect(g, x, y, w, h, 14, COL_CYAN);
+    } else if (big) {
+        ui_fill_rrect(g, x, y, w, h, 14, COL_SURFACE);
+        ui_stroke_rrect(g, x, y, w, h, 14, (UiColor){ 32, 44, 66, 255 });
+    }
+}
+
+void ui_draw_keys(UiGfx *g, int cx, int cy, int size, const char *keys) {
+    char name[5][16];
+    int  w[5], n = 0, total = 0;
+    const int gap = size / 2;
+    for (const char *p = keys; *p && n < 5; n++) {
+        size_t len = strcspn(p, "+");
+        snprintf(name[n], sizeof(name[n]), "%.*s", (int)len, p);
+        w[n] = ui_text_width(g, FONT_XL, name[n]) + 28;
+        if (w[n] < size) w[n] = size;
+        total += w[n] + (n ? gap : 0);
+        p += len;
+        if (*p == '+') p++;
+    }
+    int x = cx - total / 2;
+    for (int i = 0; i < n; i++) {
+        if (i) {
+            ui_text_center_xy(g, FONT_LG, x + gap / 2, cy, COL_MUTED, "+");
+            x += gap;
+        }
+        ui_fill_rrect(g, x, cy - size / 2, w[i], size, 14, (UiColor){ 36, 48, 72, 255 });
+        ui_stroke_rrect(g, x, cy - size / 2, w[i], size, 14, (UiColor){ 98, 120, 160, 255 });
+        ui_text_center_xy(g, FONT_XL, x + w[i] / 2, cy, COL_WHITE, name[i]);
+        x += w[i];
+    }
+}
+
+void ui_draw_step(UiGfx *g, int x, int cy, int max_w, const char *num, const char *text) {
+    ui_fill_circle(g, x + 13, cy, 13, COL_CYAN_DARK);
+    ui_stroke_rrect(g, x, cy - 13, 26, 26, 13, ui_alpha(COL_CYAN, 170));
+    ui_text_center_xy(g, FONT_XS, x + 13, cy, COL_CYAN, num);
+    ui_text_clipped_mid(g, FONT_MD, x + 38, cy, max_w - 38, COL_TEXT, text);
 }

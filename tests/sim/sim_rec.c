@@ -92,10 +92,14 @@ static volatile unsigned g_fps = 30, g_idr_every = 30, g_idr_size = 60000, g_p_s
 static volatile uint64_t g_real_lost, g_real_audio_lost;
 static volatile uint64_t g_first_sent, g_last_sent;
 static volatile int g_glue_headers, g_huge_every;
+static volatile int64_t  g_v_clock_us, g_a_clock_us;      // when each clock of the recorder began (it starts again between HOME and a game)
+static volatile uint64_t g_audio_off_until_ms;
+static volatile bool g_other_headers, g_skip_key;
 static volatile uint64_t g_video_off_until_ms;            // the game shows no new picture, but its sound goes on
 static volatile bool g_need_key;                          // a picture was lost whole: what follows is useless until a keyframe
 static volatile unsigned g_steps_back, g_orphans;         // blocks stored with an earlier time / without their keyframe
 static uint64_t g_wrote_v, g_wrote_a;
+static volatile unsigned g_audio_worst_ms; // longest time without sound stored
 bool __real_mkv_write_video_nal(MkvMuxer *m, const uint8_t *d, size_t n, uint64_t ms, bool key);
 bool __wrap_mkv_write_video_nal(MkvMuxer *m, const uint8_t *d, size_t n, uint64_t ms, bool key) {
     if (!m->video_frames) g_wrote_v = g_wrote_a = 0;
@@ -107,8 +111,16 @@ bool __wrap_mkv_write_video_nal(MkvMuxer *m, const uint8_t *d, size_t n, uint64_
 bool __real_mkv_write_audio_mix(MkvMuxer *m, const int16_t *d, size_t n, uint64_t ms);
 bool __wrap_mkv_write_audio_mix(MkvMuxer *m, const int16_t *d, size_t n, uint64_t ms) {
     if (ms < g_wrote_a) g_steps_back++;
+    else if (m->audio_packets && ms - g_wrote_a > g_audio_worst_ms) g_audio_worst_ms = (unsigned)(ms - g_wrote_a);
     g_wrote_a = ms;
     return __real_mkv_write_audio_mix(m, d, n, ms);
+}
+// The mix takes long enough for the picture to change files between a sound being measured and being stored.
+static volatile unsigned g_mix_ms;
+void __real_studio_mixer_process(StudioMixerState *st, const int16_t *g, const int16_t *m, size_t n, int gv, int mg, int ng, int ad, bool dsp, int16_t *o, int16_t *iso);
+void __wrap_studio_mixer_process(StudioMixerState *st, const int16_t *g, const int16_t *m, size_t n, int gv, int mg, int ng, int ad, bool dsp, int16_t *o, int16_t *iso) {
+    __real_studio_mixer_process(st, g, m, n, gv, mg, ng, ad, dsp, o, iso);
+    if (g_mix_ms) sim_sleep_ms(g_mix_ms);
 }
 static struct { uint8_t *data; size_t *at, *len; unsigned n; uint8_t head[200]; size_t head_len; } g_clip; // real H.264, optional
 
@@ -118,7 +130,7 @@ static void sim_wait_us(uint64_t us) { while (sim_ns() / 1000 < us) svcSleepThre
 Result studio_grcd_transfer_video(StudioGrcd *g, void *buf, size_t max, u32 *sz, u64 *ts, u32 *lost) {
     static uint64_t frame, dropped; static unsigned clip_at; (void)g;
     while (!g_game_has_video) sim_sleep_ms(20); // real grc:d never returns without a recordable game
-    if (sim_ms() < g_video_off_until_ms) { while (sim_ms() < g_video_off_until_ms) sim_sleep_ms(5); frame = sim_ns() / 1000 * g_fps / 1000000; g_force_idr = true; }
+    if (sim_ms() < g_video_off_until_ms) { while (sim_ms() < g_video_off_until_ms) sim_sleep_ms(5); frame = sim_ns() / 1000 * g_fps / 1000000; g_force_idr = !g_skip_key; if (g_skip_key) { g_need_key = true; g_skip_key = false; } }
     if (g_core_held) { // nobody captures the screen: a gap, and no picture counted as lost
         while (g_core_held) usleep(200);
         uint64_t f = sim_ns() / 1000 * g_fps / 1000000;
@@ -141,19 +153,20 @@ Result studio_grcd_transfer_video(StudioGrcd *g, void *buf, size_t max, u32 *sz,
     if (idr && g_glue_headers) { // headers glued to the picture
         head = g_clip.n ? g_clip.head_len : 12;
         if (g_clip.n) memcpy(buf, g_clip.head, head);
-        else memcpy(buf, "\0\0\0\1\x67\x64\x0c\x20\0\0\0\1\x68\xee", head = 14);
+        else memcpy(buf, g_other_headers ? "\0\0\0\1\x67\x64\x0c\x1f\0\0\0\1\x68\xee" : "\0\0\0\1\x67\x64\x0c\x20\0\0\0\1\x68\xee", head = 14);
     }
     if (head + n > max) { g_need_key = true; return GRCD_FRAME_TOO_BIG; }
     if (src) memcpy((uint8_t *)buf + head, src, n);
     else { memset((uint8_t *)buf + head, 0x55, n); memcpy((uint8_t *)buf + head, idr ? "\0\0\0\1\x65" : "\0\0\0\1\x41", 5); }
     *sz = (u32)(head + n);
-    *ts = frame_time_us(frame);
+    *ts = frame_time_us(frame) - g_v_clock_us;
     *lost = (u32)dropped; dropped = 0;
     return 0;
 }
 Result studio_grcd_transfer_audio(StudioGrcd *g, void *buf, size_t max, u32 *sz, u64 *ts, u32 *lost) {
     static uint64_t pkt, dropped; (void)g; (void)max;
     while (!g_game_has_video) sim_sleep_ms(20);
+    if (sim_ms() < g_audio_off_until_ms) { while (sim_ms() < g_audio_off_until_ms) sim_sleep_ms(5); pkt = sim_ns() / 1000 * 48 / 1024000; }
     uint64_t now = sim_ns() / 1000 * 48 / 1024000;
     if (now > pkt) { dropped += now - pkt; if (g_want_record && g_rec_state == REC_RECORDING) g_real_audio_lost += now - pkt; pkt = now; }
     pkt++;
@@ -161,7 +174,7 @@ Result studio_grcd_transfer_audio(StudioGrcd *g, void *buf, size_t max, u32 *sz,
     int16_t *o = buf; // 440 Hz tone, so a decoded file can be checked by ear or by tool
     for (unsigned i = 0; i < 1024; i++) o[2 * i] = o[2 * i + 1] = (int16_t)(8000.0 * sin(2 * M_PI * 440.0 * (double)((pkt * 1024 + i) % 48000) / 48000.0));
     *sz = 4096;
-    *ts = pkt * 1024000ULL / 48;
+    *ts = pkt * 1024000ULL / 48 - g_a_clock_us;
     *lost = (u32)dropped; dropped = 0;
     return 0;
 }
@@ -265,9 +278,22 @@ void fsExit(void) {}
 Result fsdevMountSdmc(void) { return 0; }
 Result fsdevUnmountAll(void) { return 0; }
 Result fsdevGetLastResult(void) { return 0x202; }
-Result pmdmntInitialize(void) { return KERNELRESULT(NotFound); }
+Result pmdmntInitialize(void) { return 0; }
 Result pmdmntGetApplicationProcessId(u64 *p) { (void)p; return KERNELRESULT(NotFound); }
 void pmdmntExit(void) {}
+// Which programs the console runs: the ones we know, others, or no answer.
+static const char *g_run_grc, *g_run_am;
+static volatile uint64_t g_grc_from_ms; // "am" opens "grc" only when it gets to the HOME menu, after this module
+Result pmdmntGetProcessId(u64 *pid, u64 id) { *pid = id & 0xFF; return g_run_am && (*pid != 0x35 || sim_ms() >= g_grc_from_ms) ? 0 : KERNELRESULT(NotFound); }
+Result ldrDmntInitialize(void) { return 0; }
+void ldrDmntExit(void) {}
+Result ldrDmntGetProcessModuleInfo(u64 pid, LoaderModuleInfo *o, size_t max, s32 *n) {
+    const char *h = pid == 0x35 ? g_run_grc : g_run_am;
+    memset(o, 0, max * sizeof *o);
+    for (int i = 0; i < 20; i++) sscanf(h + 2 * i, "%2hhx", &o[0].build_id[i]);
+    *n = 1;
+    return 0;
+}
 char *fake_heap_start, *fake_heap_end;
 #include "sim_extra.h"
 
@@ -291,6 +317,31 @@ static bool log_has(const char *s) {
     return strstr(buf, s) != NULL;
 }
 
+// The console leaves the HOME menu for a game and comes back: twice the recorder closes and starts again,
+// its clock too, a little ahead of where the recording began.
+static void recorder_restarts(const char *sc) {
+    for (int k = 0; k < 2; k++) {
+        uint64_t now = sim_ms(), v_on = now + 1200, a_on = strstr(sc, "audio_first") ? now + 900 : strstr(sc, "audio_late") ? now + 1500 : v_on;
+        bool apart = strstr(sc, "audio_apart") != NULL; // the sound keeps its old clock
+        if (strstr(sc, "near")) { // so quick that the old clock is only 0.4 s ahead of the new one: easy to take for the right one
+            v_on = now + 100; a_on = now + 180;
+            g_video_off_until_ms = v_on; sim_sleep_ms(50); g_v_clock_us += 400000;
+            while (sim_ms() < a_on) sim_sleep_ms(2);
+            g_a_clock_us = g_v_clock_us;
+            sim_sleep_ms(6000);
+            continue;
+        }
+        if (strstr(sc, "headers")) g_other_headers = !g_other_headers;
+        if (strstr(sc, "nokey")) g_skip_key = true;
+        g_video_off_until_ms = v_on; if (!strstr(sc, "audio_late")) g_audio_off_until_ms = a_on;
+        sim_sleep_ms(400); g_v_clock_us = (int64_t)v_on * 1000 - 900000; // late: the sound of the old clock goes on past the change
+        if (!apart && !strstr(sc, "audio_late")) g_a_clock_us = g_v_clock_us;
+        while (sim_ms() < a_on) sim_sleep_ms(5);
+        if (!apart) g_a_clock_us = g_v_clock_us;
+        sim_sleep_ms(5000);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *sc = argc > 1 ? argv[1] : "normal";
     bool sixty = !strncmp(sc, "fps60", 5);
@@ -302,9 +353,11 @@ int main(int argc, char **argv) {
         if (strstr(sc, "ignored")) g_fps = 30;      // console kept 30 fps despite the setting
         if (strstr(sc, "split")) { g_split_bytes = 9000000; g_mkv_open_delay_ms = 40; } // new file while the card is busy
         if (strstr(sc, "glued")) g_glue_headers = 1;
+        if (strstr(sc, "race")) { g_split_bytes = 2000000; g_mix_ms = 14; }
         if (strstr(sc, "huge")) g_huge_every = 3;
         if (strstr(sc, "pauses")) { g_pause_every = 3 << 20; g_pause_ms = 400; } // measured on a console: 200-800 ms every ~24 MB
         if (strstr(sc, "noprio")) g_prio_ignored = true;
+        if (strstr(sc, "headers")) g_glue_headers = 1;
         if (strstr(sc, "quiet")) { g_idr_size = 4000; g_p_size = 300; } // a still picture
         if (argc > 2) g_glue_headers = 1; // a real clip brings its own headers
     }
@@ -323,15 +376,46 @@ int main(int argc, char **argv) {
         g_usb_ndev = 1;
     }
     __real_fclose(c);
+    const bool all = !strncmp(sc, "all_", 4);
+    if (all) {
+        g_run_grc = k_recall[0].build; g_run_am = k_recall[1].build;
+        record_all_write(true);
+        if (strstr(sc, "late")) g_grc_from_ms = 10000;
+        if (strstr(sc, "unsupported")) g_run_am = "00112233445566778899AABBCCDDEEFF00112233";
+        if (strstr(sc, "unknown")) g_run_grc = g_run_am = NULL;
+        if (strstr(sc, "off")) { StudioConfig o; studio_config_load(&o); o.record_all = false; studio_config_save(&o); }
+        if (strstr(sc, "safe_mode")) __real_fclose(fopen(STUDIO_BOOT_GUARD_PATH, "w"));
+    }
     if (!strcmp(sc, "no_usb_mitm")) __real_fclose(fopen("sdmc:/config/switchstudio/no_usb_mitm.flag", "w"));
     printf("[%s]\n", sc);
 
     pthread_t t; pthread_create(&t, NULL, run_module, NULL);
+    if (!strcmp(sc, "all_safe_mode")) {
+        sim_sleep_ms(3000);
+        StudioConfig o; studio_config_load(&o);
+        CHECK(record_all_files() == RECALL_NONE && !o.record_all && !o.mic_enabled, "a start that failed takes the files away and keeps the other choices");
+        CHECK(log_has("SAFE_MODE"), "and says why");
+        goto done;
+    }
     for (int i = 0; i < 1000 && !(g_capture_ok && access(STUDIO_BOOT_GUARD_PATH, F_OK) != 0 && sim_ms() > 7500); i++) sim_sleep_ms(20);
     CHECK(g_capture_ok, "module booted");
     CHECK(__nx_fs_num_sessions == 1 && g_time_sessions == 0, "idle module holds 1 fs session and no time session");
 
-    if (!strcmp(sc, "normal")) {
+    if (all) {
+        const char *now = strstr(sc, "unsupported") ? "record_all: now=unsupported grc=0D405A028B287E4F70F98CE6E1D8D6E97AEB7559 am=00112233445566778899AABBCCDDEEFF00112233 "
+                        : strstr(sc, "unknown") ? "record_all: now=unknown grc=? am=? "
+                        : "record_all: now=on grc=0D405A028B287E4F70F98CE6E1D8D6E97AEB7559 am=A8069068BE60FC5C27943C565A3C62F166ABF691 ";
+        if (strstr(sc, "late")) {
+            CHECK(log_has("record_all: now=unknown grc=? "), "no answer before the recorder opens");
+            record_all_write(false); // Turned off in the app meanwhile: that is for the next start
+            while (sim_ms() < g_grc_from_ms + 2500) sim_sleep_ms(20);
+        }
+        CHECK(log_has(now), "status: %s", now);
+        if (strstr(sc, "late")) record_all_write(true);
+        CHECK(record_all_files() == (strstr(sc, "off") ? RECALL_NONE : RECALL_ALL), "the files follow the choice");
+        PRESS_REC(); CHECK(wait_state(REC_RECORDING, 4000), "recording starts with no game open");
+        sim_sleep_ms(1500); PRESS_REC(); CHECK(wait_state(REC_IDLE, 3000), "and stops");
+    } else if (!strcmp(sc, "normal")) {
         PRESS_REC(); CHECK(wait_state(REC_RECORDING, 4000), "recording starts");
         sim_sleep_ms(6000); PRESS_REC();
         CHECK(wait_state(REC_IDLE, 3000), "recording stops");
@@ -355,10 +439,12 @@ int main(int argc, char **argv) {
             CHECK(wait_state(REC_IDLE, 30000), "rehearsal ends by itself"); sim_sleep_ms(500);
             CHECK(reason_has("rehearsal_ok"), "reason=%s", g_last_stop_reason);
         } else {
-            sim_sleep_ms(20000);
+            if (strstr(sc, "switch")) { sim_sleep_ms(6000); recorder_restarts(sc); sim_sleep_ms(3000); }
+            else sim_sleep_ms(20000);
             g_buttons = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Down; sim_sleep_ms(1800); g_buttons = 0;
             CHECK(wait_state(REC_IDLE, 4000), "live stops"); sim_sleep_ms(500);
             CHECK(reason_has("live_user_stop"), "reason=%s", g_last_stop_reason);
+            if (strstr(sc, "switch")) CHECK(g_clock_resets == 2, "both changes of the recorder noticed (%u)", g_clock_resets);
         }
         sim_live_numbers(&v, &a, &d, &pk, &rt, &sz);
         printf("    info live video=%u audio=%u dropped=%u peak=%u/%u KB retries=%u recorder_lost=%u fps=%u\n", v, a, d, pk / 1024, sz / 1024, rt, g_last_cap.lost, cap_stats_fps100(&g_last_cap));
@@ -372,6 +458,7 @@ int main(int argc, char **argv) {
         uint64_t stall = strstr(sc, "slow5") ? 5000 : strstr(sc, "slow") ? 2000 : 0;
         PRESS_REC(); CHECK(wait_state(REC_RECORDING, 4000), "recording starts");
         sim_sleep_ms(6000);
+        if (strstr(sc, "switch")) recorder_restarts(sc);
         if (stall) g_sd_stall_until_ms = sim_ms() + stall;
         if (strstr(sc, "rejoin")) { sim_sleep_ms(4500); g_video_off_until_ms = sim_ms() + 6500; } // the picture stops while the card is still behind
         if (strstr(sc, "split_error")) {
@@ -381,7 +468,7 @@ int main(int argc, char **argv) {
             CHECK(g_led_errors > 0, "error LED shown");
             goto done;
         }
-        sim_sleep_ms(strstr(sc, "long") ? 60000 : 14000);
+        sim_sleep_ms(strstr(sc, "long") ? 60000 : strstr(sc, "switch") ? 3000 : 14000);
         if (strstr(sc, "starved")) { g_background_waits_until_ms = sim_ms() + 8000; sim_sleep_ms(600); }
         PRESS_REC();
         CHECK(wait_state(REC_IDLE, strstr(sc, "starved") ? 12000 : 6000), "recording stops"); sim_sleep_ms(1500);
@@ -395,7 +482,7 @@ int main(int argc, char **argv) {
             if (g_prio_ignored) CHECK(c->holes >= 3, "a console that ignores the priority shows it in the report");
             else CHECK(c->holes == 0 && c->max_gap_ms < 40, "pauses of the card do not reach the picture (%u, %u ms)", c->holes, c->max_gap_ms);
         }
-        if (!stall && !strstr(sc, "split")) CHECK(g_card_crooked <= 1, "writes start on a sector boundary (%u crooked)", g_card_crooked);
+        if (!stall && !strstr(sc, "split") && !strstr(sc, "headers")) CHECK(g_card_crooked <= 1, "writes start on a sector boundary (%u crooked)", g_card_crooked);
         if (strstr(sc, "quiet")) CHECK(g_card_longest_wait_ms > 400 && g_card_longest_wait_ms < 2600, "a quiet picture still reaches the card in time");
         printf("    info fps=%u.%02u frames=%u lost=%u(real %llu) too_big=%u skipped=%u holes=%u busy_max=%u us peak=%u/%u KB audio_lost=%u extra=%u KB mb=%.1f\n",
                fps / 100, fps % 100, c->frames, c->lost, (unsigned long long)g_real_lost, c->too_big, c->skipped, c->holes, c->busy_max_us,
@@ -411,12 +498,25 @@ int main(int argc, char **argv) {
         const char *i1 = strstr(rep, "core3_idle_pct="), *i2 = strstr(rep, "idle_before_pct="), *mt = strstr(rep, " main=");
         int idle = i1 ? atoi(i1 + 15) : -2, before = i2 ? atoi(i2 + 16) : -2, own = mt ? atoi(mt + 6) : -2;
         CHECK(idle >= 29 && idle <= 30 && before >= 29 && before <= 30 && own >= 19 && own <= 20, "report shows who uses the core (%d%%, %d%%, %d)", idle, before, own);
-        if (strstr(sc, "ignored")) {
+        if (strstr(sc, "race")) {
+            int64_t apart = (int64_t)g_wrote_v - (int64_t)g_wrote_a;
+            CHECK(g_total_recordings > 5 && apart > -150 && apart < 150, "%u files, and in the last one sound and picture end together (%d ms)", g_total_recordings, (int)apart);
+        } else if (strstr(sc, "ignored")) {
             CHECK(fps > 2950 && fps < 3050, "report tells the console kept 30 fps");
         } else if (strstr(sc, "lowmem_huge")) {
             CHECK(c->too_big > 0 && c->skipped > 0 && c->frames > 800, "pictures that do not fit: %u, waits for the next keyframe", c->too_big);
         } else if (strstr(sc, "rejoin")) {
             CHECK(fps > 5900 && fps < 6050 && c->holes == 1 && c->max_gap_ms > 6000, "a long stop of the picture does not count as slow video");
+        } else if (strstr(sc, "switch")) {
+            CHECK(g_clock_resets == 2, "both changes of the recorder noticed (%u)", g_clock_resets);
+            CHECK(fps > 5300 && fps < 6050 && c->max_gap_ms < 1500, "60 fps before and after the changes, longest stop %u ms", c->max_gap_ms);
+            int64_t apart = (int64_t)g_wrote_v - (int64_t)g_wrote_a;
+            CHECK(apart > -100 && apart < 100, "sound and picture end together (%d ms)", (int)apart);
+            unsigned want = strstr(sc, "headers") ? 7000 : 18000;
+            CHECK(g_wrote_v > want && g_wrote_v < want + 5500, "the file lasts what was recorded (%u ms)", (unsigned)g_wrote_v);
+            CHECK(g_total_recordings == (strstr(sc, "headers") ? 3u : 1u), "files: %u", g_total_recordings);
+            CHECK(g_audio_worst_ms < (strstr(sc, "audio_apart") ? 2500u : 1900u), "longest silence %u ms", g_audio_worst_ms);
+            CHECK(log_has("recorder_changes=2"), "and the status tells it");
         } else if (stall < 5000 && !strstr(sc, "lowmem_slow") && !strstr(sc, "noprio")) {
             CHECK(fps > 5950 && fps < 6050, "60 fps measured");
             CHECK(c->lost <= (strstr(sc, "split") ? 10u : 4u), "pictures lost by us: %u", c->lost);

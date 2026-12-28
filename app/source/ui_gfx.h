@@ -88,6 +88,7 @@ void ui_text_mid_right(UiGfx *g, UiFontId fid, int right_x, int cy, UiColor c, c
 void ui_text_center_xy(UiGfx *g, UiFontId fid, int cx, int cy, UiColor c, const char *text);
 void ui_text_clipped(UiGfx *g, UiFontId fid, int x, int y, int max_w, UiColor c, const char *text);
 void ui_text_clipped_mid(UiGfx *g, UiFontId fid, int x, int cy, int max_w, UiColor c, const char *text);
+void ui_text_wrap(UiGfx *g, UiFontId fid, int x, int y, int max_w, int lines, UiColor c, const char *text);
 
 // Studio UI components
 void ui_draw_card(UiGfx *g, int x, int y, int w, int h, int r, bool focused);
@@ -101,6 +102,9 @@ int  ui_draw_btn_hint(UiGfx *g, int x, int y, const char *btn, const char *label
 void ui_draw_play_triangle(UiGfx *g, int cx, int cy, int size, UiColor c);
 void ui_draw_pause_bars(UiGfx *g, int cx, int cy, int size, UiColor c);
 void ui_draw_mic_icon(UiGfx *g, int cx, int cy, UiColor c);
+void ui_draw_row(UiGfx *g, int x, int y, int w, int h, bool big, bool focused);              // A line of a list; big = one that matters
+void ui_draw_keys(UiGfx *g, int cx, int cy, int size, const char *keys);                      // "L+R+↑" as buttons to press together
+void ui_draw_step(UiGfx *g, int x, int cy, int max_w, const char *num, const char *text);
 
 static inline UiColor ui_alpha(UiColor c, uint8_t a) {
     c.a = a;
